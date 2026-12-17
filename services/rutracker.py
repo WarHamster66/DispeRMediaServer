@@ -19,6 +19,7 @@ import re
 import threading
 import time
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from urllib.parse import quote, urlencode, urljoin
 
@@ -38,6 +39,7 @@ _LOGIN_TTL = 600
 _LOGGED_IN = 'id="logged-in-username"'
 
 _lock = threading.Lock()
+_auth_lock = threading.RLock()
 _solve_lock = threading.Lock()
 _state: dict = {}   # {ua, cookies: [{name, value, domain, path}], name, since, solved_at, sort_seeders}
 _login: dict = {}   # начатый вход: {cap_sid, cap_field, ts}
@@ -88,6 +90,16 @@ def logged_in_as() -> str | None:
         return (_state.get('name') or config.RUTRACKER_USER or '?') if has_session else None
 
 
+def _serialized(func):
+    """Не менять общий аккаунт посреди проверки или восстановления входа."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with _auth_lock:
+            return func(*args, **kwargs)
+    return wrapped
+
+
+@_serialized
 def forget_session() -> None:
     """Забыть вход (пропуск Cloudflare оставляем — он к аккаунту не привязан)."""
     with _lock:
@@ -129,57 +141,79 @@ def _is_challenge(r: requests.Response) -> bool:
             and (r.headers.get('cf-mitigated') == 'challenge' or b'Just a moment' in r.content[:3000]))
 
 
-def _solve_challenge(url: str) -> None:
-    """Пройти проверку браузером на той самой странице, которую она закрыла
-    (главную Cloudflare не проверяет — там пропуск не выдают)."""
+def _solve_challenge(url, previous, progress):
     with _solve_lock:
-        if time.time() - _state.get('solved_at', 0) < 60:
-            return  # другой поток только что прошёл проверку
-        sol = flaresolverr.solve(url)
-        if not any(c['name'] == 'cf_clearance' for c in sol['cookies']):
-            logger.warning('RuTracker: FlareSolverr не получил пропуск cf_clearance')
+        if _state.get('solved_at') != previous:
+            return  # другой поток уже обновил пропуск
+        for attempt in range(2):
+            if progress:
+                progress('🔄 Повторяю проверку Cloudflare…' if attempt else
+                         '⏳ Прохожу проверку Cloudflare (до 2 минут на попытку)…')
+            try:
+                sol = flaresolverr.solve(url)
+                break
+            except flaresolverr.ChallengeTimeout:
+                logger.warning('RuTracker: таймаут Cloudflare, попытка %d/2', attempt + 1)
+                if attempt:
+                    raise RuTrackerError('Cloudflare дважды не ответил вовремя. '
+                                         'Повтори запрос позже. Вход не проверен.') from None
+        # У браузера своя сессия сайта. Не заменяем ею вход пользователя.
+        fresh = [c for c in sol['cookies'] if c['name'].startswith(('cf_', '__cf'))]
+        if not any(c['name'] == 'cf_clearance' and c['value'] for c in fresh):
+            raise RuTrackerError('Cloudflare не выдал пропуск. Повтори запрос позже.')
         with _lock:
-            fresh = {c['name'] for c in sol['cookies']}
-            cookies = [c for c in _state.get('cookies', []) if c['name'] not in fresh]
+            names = {c['name'] for c in fresh}
+            cookies = [c for c in _state.get('cookies', []) if c['name'] not in names]
             cookies += [{'name': c['name'], 'value': c['value'], 'domain': c.get('domain', ''),
-                         'path': c.get('path', '/')} for c in sol['cookies']]
+                         'path': c.get('path', '/')} for c in fresh]
             _state.update(cookies=cookies, ua=sol['user_agent'] or _state.get('ua') or _UA,
                           solved_at=time.time())
             _persist()
         logger.info('RuTracker: проверка Cloudflare пройдена (FlareSolverr)')
+        if progress:
+            progress('✅ Проверка Cloudflare пройдена. Продолжаю…')
 
 
-def _request(method: str, path: str, **kw) -> requests.Response:
+def _request(method: str, path: str, progress=None, **kw) -> requests.Response:
     """Запрос к сайту: при проверке Cloudflare — пройти её и повторить."""
     url = urljoin(_base(), path)
     kw.setdefault('timeout', _TIMEOUT)
     solved = False
     last = ''
-    for attempt in range(3):
+    failures = 0
+    while failures < 3:
+        previous = _state.get('solved_at')
         s = _session()
         try:
             r = s.request(method, url, **kw)
         except requests.RequestException as e:
             last = e.__class__.__name__
-            time.sleep(3)
+            failures += 1
+            if failures < 3:
+                time.sleep(3)
             continue
         if _is_challenge(r):
             if solved:
                 raise RuTrackerError('Cloudflare не пускает даже после проверки браузером')
             try:
                 # браузер умеет только GET — для отправки формы проходим проверку на её странице
-                _solve_challenge(url if method == 'GET' else urljoin(_base(), 'forum/login.php'))
+                _solve_challenge(url if method == 'GET' else urljoin(_base(), 'forum/login.php'),
+                                 previous, progress)
             except flaresolverr.FlareSolverrError as e:
                 raise RuTrackerError(str(e)) from None
             solved = True
             continue
         if r.status_code >= 500:
             last = f'HTTP {r.status_code}'
-            time.sleep(3)
+            failures += 1
+            if failures < 3:
+                time.sleep(3)
             continue
         _remember_cookies(s)
         return r
-    raise RuTrackerError(f'RuTracker не отвечает ({last or "?"})')
+    if last == 'ProxyError':
+        raise RuTrackerError('Нет соединения с прокси. Проверь PROXY_URL.')
+    raise RuTrackerError(f'Сайт временно недоступен ({last}). Повтори запрос позже.')
 
 
 def _page(r: requests.Response) -> str:
@@ -206,11 +240,12 @@ def _captcha_url(page: str) -> str:
     return _find(r'<img[^>]+src="([^"]*/captcha/[^"]+)"', page)
 
 
-def start_login() -> bytes | None:
+@_serialized
+def start_login(progress=None) -> bytes | None:
     """Шаг 1: открыть страницу входа. Вернёт картинку капчи или None (капча не нужна)."""
     if not is_configured():
         raise RuTrackerError('в .env нет RUTRACKER_USER / RUTRACKER_PASSWORD')
-    page = _page(_request('GET', 'forum/login.php'))
+    page = _page(_request('GET', 'forum/login.php', progress=progress))
     img = _captcha_url(page)
     pending = {'ts': time.time()}
     image = None
@@ -224,7 +259,8 @@ def start_login() -> bytes | None:
     return image
 
 
-def finish_login(code: str = '') -> str:
+@_serialized
+def finish_login(code: str = '', progress=None) -> str:
     """Шаг 2: войти (с кодом капчи, если она была). Вернёт имя на сайте."""
     with _lock:
         pending = dict(_login)
@@ -235,7 +271,7 @@ def finish_login(code: str = '') -> str:
             'login': 'вход'}
     if pending.get('cap_sid') and pending.get('cap_field'):
         form.update({'cap_sid': pending['cap_sid'], pending['cap_field']: code.strip()})
-    r = _request('POST', 'forum/login.php', data=urlencode(form, encoding=_ENC),
+    r = _request('POST', 'forum/login.php', progress=progress, data=urlencode(form, encoding=_ENC),
                  headers={'Content-Type': 'application/x-www-form-urlencoded',
                           'Referer': _base() + 'forum/login.php'})
     page = _page(r)
@@ -260,18 +296,61 @@ def finish_login(code: str = '') -> str:
 
 # ── search ────────────────────────────────────────────────────────────────────
 
-def search(query: str) -> list[dict]:
+def _authenticated_get(path, progress=None, *, torrent=False, **kwargs):
+    # Один общий аккаунт. Не запускаем два восстановления одновременно.
+    with _auth_lock:
+        if not logged_in_as():
+            raise NeedLogin('Нужно войти — /rutracker')
+        for attempt in range(2):
+            r = _request('GET', path, progress=progress, **kwargs)
+            if r.status_code != 200:
+                raise RuTrackerError(f'Сайт вернул HTTP {r.status_code}. Вход не проверен.')
+            if torrent and r.content.startswith(b'd'):
+                return r
+            page = _page(r)
+            if _LOGGED_IN in page:
+                return r
+            if ('/login.php' not in r.url.split('?')[0]
+                    and not re.search(r"""name=["']login_username["']""", page)):
+                raise RuTrackerError('Не удалось проверить вход. Повтори запрос позже.')
+            if attempt or not is_configured():
+                forget_session()
+                raise NeedLogin('Сессия истекла. Войди через /rutracker')
+            if _login and time.time() - _login['ts'] < _LOGIN_TTL:
+                raise NeedLogin('Заверши начатый вход — /rutracker')
+            if progress:
+                progress('🔑 Сессия истекла. Вхожу заново…')
+            forget_session()
+            if start_login(progress) is not None:
+                with _lock:
+                    _login.clear()
+                forget_session()
+                raise NeedLogin('Нужна капча. Отправь /rutracker и введи код с картинки.')
+            try:
+                finish_login(progress=progress)
+            except BadCaptcha:
+                forget_session()
+                raise NeedLogin('Нужна капча — /rutracker') from None
+            except BadCredentials:
+                forget_session()
+                raise NeedLogin('Проверь логин и пароль через /rutracker') from None
+            if progress:
+                progress('✅ Вход восстановлен. Повторяю запрос…')
+
+
+def verify_login(progress=None) -> str:
+    page = _page(_authenticated_get('forum/tracker.php', progress))
+    return _text(_find(r'id="logged-in-username"[^>]*>(.*?)</a>', page)) or logged_in_as()
+
+
+def search(query: str, progress=None) -> list[dict]:
     """Раздачи по запросу, сначала — где больше раздающих (до 50 шт.)."""
-    if not logged_in_as():
-        raise NeedLogin('нужно войти на RuTracker')
     words = ' '.join(re.sub(r'[^0-9A-Za-zА-Яа-яЁё]+', ' ', query).split())
     if not words:
         return []
     sort = _state.get('sort_seeders', '10')
-    page = _page(_request('GET', f"forum/tracker.php?nm={quote(words, encoding=_ENC)}&o={sort}&s=2"))
-    if _LOGGED_IN not in page:
-        forget_session()
-        raise NeedLogin('сессия RuTracker истекла')
+    page = _page(_authenticated_get(
+        f"forum/tracker.php?nm={quote(words, encoding=_ENC)}&o={sort}&s=2", progress))
     _check_sort_param(page, sort)
     results = _parse_results(page)
     if not results and 'tor-tbl' in page and 'tCenter' in page and 'Не найдено' not in page:
@@ -321,15 +400,10 @@ def _parse_results(page: str) -> list[dict]:
 
 def download(topic_id: str) -> bytes:
     """.torrent раздачи (нужен вход)."""
-    if not logged_in_as():
-        raise NeedLogin('нужно войти на RuTracker')
-    r = _request('GET', f'forum/dl.php?t={topic_id}',
-                 headers={'Referer': f'{_base()}forum/viewtopic.php?t={topic_id}'})
+    r = _authenticated_get(f'forum/dl.php?t={topic_id}', torrent=True,
+                           headers={'Referer': f'{_base()}forum/viewtopic.php?t={topic_id}'})
     if r.content.startswith(b'd'):
         return r.content
-    if _LOGGED_IN not in _page(r) and 'login' in r.url:
-        forget_session()
-        raise NeedLogin('сессия RuTracker истекла')
     raise RuTrackerError('вместо .torrent-файла пришло что-то другое')
 
 

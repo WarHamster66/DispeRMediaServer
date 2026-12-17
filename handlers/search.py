@@ -107,7 +107,15 @@ def _run(bot, chat_id: int, msg_id: int, query: str, use_lf: bool, use_rt: bool)
                 _sessions.pop(k, None)
         _sessions[token] = s
 
-    rt_thread = _thread(_search_rt, s, name='RuTrackerSearch') if use_rt else None
+    def progress(text):
+        with s['lock']:
+            s['progress'] = text
+            if s['view'] == 'wait':
+                _edit(bot, chat_id, msg_id, f'🔎 {html.escape(query)}\nRuTracker — {text}')
+            elif s['view'] == 'home':
+                _show_home(bot, chat_id, msg_id, token, s)
+
+    rt_thread = _thread(_search_rt, s, progress, name='RuTrackerSearch') if use_rt else None
     if use_lf:
         try:
             s['shows'] = series.find_shows(query)[:_MAX_SHOWS]
@@ -130,11 +138,11 @@ def _run(bot, chat_id: int, msg_id: int, query: str, use_lf: bool, use_rt: bool)
     _show_first(bot, chat_id, msg_id, token, s)
 
 
-def _search_rt(s: dict) -> None:
+def _search_rt(s: dict, progress) -> None:
     try:
-        s['rt'] = rutracker.search(s['query'])
-    except rutracker.NeedLogin:
-        s['rt'] = 'нужно войти — /rutracker'
+        s['rt'] = rutracker.search(s['query'], progress)
+    except rutracker.NeedLogin as e:
+        s['rt'] = str(e)
     except Exception as e:
         logger.warning(f'RuTracker search failed: {e}')
         s['rt'] = str(e) or 'не ответил'
@@ -184,7 +192,7 @@ def _show_home(bot, chat_id: int, msg_id: int, token: str, s: dict) -> None:
         rt = s['rt']
         if s['use_rt']:
             if rt is None:
-                lines += ['', '🧲 <b>RuTracker</b> — ⏳ ещё ищу…']
+                lines += ['', '🧲 <b>RuTracker</b> — ' + s.get('progress', '⏳ ещё ищу…')]
             elif isinstance(rt, str):
                 lines += ['', f'🧲 <b>RuTracker</b> — ⚠️ {html.escape(rt)}']
             elif rt:

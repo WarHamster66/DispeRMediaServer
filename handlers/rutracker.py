@@ -139,8 +139,8 @@ def _download(bot, chat_id: int, message_id: int, user, token: str, idx: int) ->
     r = found['results'][idx]
     try:
         data = rutracker.download(r['id'])
-    except rutracker.NeedLogin:
-        bot.send_message(chat_id, need_login_text())
+    except rutracker.NeedLogin as e:
+        bot.send_message(chat_id, f"🔑 RuTracker: {e}")
         return
     except Exception as e:
         logger.warning(f'RuTracker .torrent download failed ({r["id"]}): {e}')
@@ -189,15 +189,29 @@ def _cmd_rutracker(bot, message) -> None:
     kb = InlineKeyboardMarkup()
     if is_admin(uid):
         kb.add(InlineKeyboardButton('✏️ Сменить аккаунт', callback_data='rt:acc'))
-    who = rutracker.logged_in_as()
-    if who:
-        kb.add(InlineKeyboardButton('🔄 Войти заново', callback_data='rt:login'))
-        bot.reply_to(message, f'✅ RuTracker: вход выполнен ({who}).\n'
-                              'Для поиска просто напиши боту название фильма или сериала.', reply_markup=kb)
+    if rutracker.logged_in_as():
+        status = bot.reply_to(message, '🔎 Проверяю вход на сайте RuTracker…')
+        _thread(_verify_login, bot, message.chat.id, status.message_id, kb, name='RuTrackerCheck')
         return
     if is_admin(uid):
         bot.reply_to(message, f'Аккаунт RuTracker: {config.RUTRACKER_USER}. Вхожу…', reply_markup=kb)
     _thread(_login_flow, bot, message.chat.id, message.from_user, 1, name='RuTrackerLogin')
+
+
+def _verify_login(bot, chat_id, message_id, kb):
+    kb.add(InlineKeyboardButton('🔄 Войти заново', callback_data='rt:login'))
+
+    def progress(text):
+        _edit(bot, chat_id, message_id, f'RuTracker — {text}')
+
+    try:
+        who = rutracker.verify_login(progress)
+        text = (f'✅ RuTracker подтвердил вход ({who}).\n'
+                'Для поиска просто напиши боту название фильма или сериала.')
+    except Exception as e:
+        logger.warning('RuTracker login check failed: %s', e)
+        text = f'⚠️ RuTracker: {e}'
+    _edit(bot, chat_id, message_id, text, kb)
 
 
 def _ask_account(bot, chat_id: int, chat_type: str, user_id: int) -> None:
