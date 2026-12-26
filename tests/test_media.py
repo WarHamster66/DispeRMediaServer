@@ -111,6 +111,13 @@ class Media(unittest.TestCase):
             self.assertNotIn('X-Plex-Token', get.call_args.kwargs['params'])
         self.assertNotIn('dummy', logfilter.redact('?X-Plex-Token=dummy&test=1'))
 
+    def test_smart_log_current_temperature_and_expiry(self):
+        path = self.home/'drive.ata.csv'
+        path.write_text('2026-01-03 14:30:20;\t1;100;0;\t194;100;223339413536;\t199;200;0;\n')
+        when = sm.datetime(2026,1,3,14,30,20).timestamp()
+        self.assertEqual(sm._smart_reading(path, when+120), (32,'14:30'))
+        self.assertIsNone(sm._smart_reading(path, when+3700))
+
     def test_correct_cpu(self):
         sensors = {'acpitz': [NS(label='temp1', current=27.8)],
                    'coretemp': [NS(label='Package id 0', current=66)]}

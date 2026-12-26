@@ -79,7 +79,9 @@ def _probe(name, func):
 def _storage():
     for path in _expected | {config.DISK_PATH}:
         check_target(path)
-    return f'Свободно {psutil.disk_usage(config.DISK_PATH).free / 2**30:.0f} ГиБ'
+    reading = sm.media_temperature()
+    extra = f' · {reading[0]} °C (SMART, {reading[1]})' if reading else ''
+    return f'Свободно {psutil.disk_usage(config.DISK_PATH).free / 2**30:.0f} ГиБ' + extra
 
 
 def _samba():

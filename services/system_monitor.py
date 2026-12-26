@@ -1,5 +1,8 @@
 """System metrics: CPU, RAM, disk, temperature, network, services, logs."""
 import logging
+from datetime import datetime
+from pathlib import Path
+import time
 import os
 import subprocess
 
@@ -63,10 +66,54 @@ def get_cpu_temperature() -> str:
     return f'🌡️ CPU: {t:g} °C' if t is not None else '🌡️ Датчик CPU недоступен'
 
 
+def _smart_reading(path, now):
+    """smartd attrlog uses ID;normalized;raw. Read the last complete ATA record only."""
+    with path.open('rb') as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - 8192))
+        line = f.read().decode('ascii', errors='replace').strip().splitlines()[-1]
+    fields = [v.strip() for v in line.split(';')]
+    when = datetime.strptime(fields[0], '%Y-%m-%d %H:%M:%S')
+    if not 0 <= now - when.timestamp() <= 3600:
+        return None
+    for i in range(1, len(fields)-2, 3):
+        if fields[i] == '194':
+            temp = int(fields[i+2]) & 255
+            if 1 <= temp <= 100:
+                return temp, when.strftime('%H:%M')
+    return None
+
+
+def media_temperature():
+    """Only trust a recent log for the serial mounted under DISK_PATH. No sudo or disk wakeup."""
+    try:
+        logdir = Path('/var/lib/smartmontools')
+        if not logdir.is_dir():
+            return None
+        disk = os.path.realpath(config.DISK_PATH)
+        devices = [p for p in psutil.disk_partitions()
+                   if os.path.commonpath([p.mountpoint, disk]) == p.mountpoint]
+        source = max(devices, key=lambda p: len(p.mountpoint)).device
+        serial = subprocess.check_output(['lsblk', '-dnro', 'SERIAL', source],
+                                         stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
+        if not serial or len(serial) < 5:
+            return None
+        logs = [p for p in logdir.glob('*.ata.csv') if p.name.endswith('-' + serial + '.ata.csv')]
+        if len(logs) == 1:
+            return _smart_reading(logs[0], time.time())
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def get_hdd_temperature() -> str:
     data = temperatures()
-    return '💿 ' + ' · '.join(f'{k}: {data[k]:g} °C' if k in data else f'{k}: нет данных'
-                            for k in ('NVMe', 'SATA'))
+    readout = media_temperature()
+    parts = [f'{name}: {data[name]:.0f} °C' for name in ('NVMe', 'SATA') if name in data]
+    if readout:
+        parts.append(f'Медиадиск: {readout[0]} °C (SMART, {readout[1]})')
+    elif 'SATA' not in data:
+        parts.append('Медиадиск: нет показаний')
+    return '💿 ' + ' · '.join(parts)
 
 
 def get_wifi_signal() -> str:
