@@ -1,5 +1,6 @@
 """Torrent commands: add (file + magnet), list, pause, resume, clear."""
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -11,6 +12,7 @@ import psutil
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from core import config
+from core.storage import save_json
 from core.audit import audit
 from core.auth import is_authorized
 from services import transmission as tr
@@ -20,13 +22,54 @@ logger = logging.getLogger(__name__)
 # Pending confirmations: {message_id: {torrent_id, file_hash, name, size, ts, chat_id, menu_msg_id}}
 # This is a dict-per-request so 10 simultaneous uploads all work independently.
 _pending: dict[int, dict] = {}
-_pending_lock = threading.Lock()
+_pending_lock = threading.RLock()
+_pending_file = config.DATA / 'pending.json'
+_confirmations = {}
+
+
+def _save_pending():
+    with _pending_lock:
+        save_json(_pending_file, {k: {**v, 'wanted': sorted(v.get('wanted', [])), 'starting': False}
+                                  for k, v in _pending.items()})
+
+
+def _restore_pending():
+    if _pending_file.exists():
+        with _pending_lock:
+            for k, v in json.loads(_pending_file.read_text('utf8')).items():
+                _pending[int(k)] = {**v, 'wanted': set(v['wanted'])}
+
+
+def waiting(hs):
+    with _pending_lock:
+        return any(v['torrent_id'] == hs for v in _pending.values())
+
+
+def control(action, hs):
+    if action == 'cancel':
+        tr.remove_from_queue(hs)
+        with _pending_lock:
+            for key, v in list(_pending.items()):
+                if v['torrent_id'] == hs:
+                    _pending.pop(key)
+            _save_pending()
+    elif action == 'resume' and not waiting(hs):
+        tr.resume_torrent(hs)
+    elif action == 'pause':
+        tr.pause_torrent(hs)
+    else:
+        raise ValueError('Сначала выбери папку в чате')
+
 
 # Если пользователь не выбрал папку за это время — торрент убирается из очереди
 _PENDING_TTL = 30 * 60  # 30 минут
 
 
 def register(bot) -> None:
+    try:
+        _restore_pending()
+    except Exception:
+        logger.exception('Не удалось восстановить выбор папок')
     bot.message_handler(commands=['torrent'])(lambda m: _cmd_torrent(bot, m))
     bot.message_handler(commands=['torrents'])(lambda m: _cmd_torrents(bot, m))
     bot.message_handler(commands=['pause'])(lambda m: _cmd_pause(bot, m))
@@ -54,14 +97,21 @@ def _pending_cleanup_loop(bot) -> None:
         expired = []
         with _pending_lock:
             for msg_id, p in list(_pending.items()):
-                if now - p.get('ts', now) > _PENDING_TTL:
-                    expired.append(p)
-                    _pending.pop(msg_id, None)
-        for p in expired:
+                if not p.get('starting') and now - p.get('ts', now) > _PENDING_TTL:
+                    expired.append((msg_id, p))
+                    p['starting'] = True
+        for key, p in expired:
             try:
-                tr.remove_torrent(p['torrent_id'], delete_data=False)
+                removed = tr.remove_from_queue(p['torrent_id'], only_pending=True)
+                with _pending_lock:
+                    _pending.pop(key, None)
+                    _save_pending()
+                if not removed:
+                    continue
             except Exception as e:
                 logger.warning(f"Could not remove expired torrent {p['name']}: {e}")
+                p['starting'] = False
+                continue
             audit('system', 'PENDING_EXPIRED', p['name'])
             try:
                 bot.edit_message_text(
@@ -87,27 +137,41 @@ def _cmd_torrents(bot, message) -> None:
         bot.reply_to(message, 'Нет доступа.')
         return
     try:
-        torrents = tr.get_all_torrents()
-        if not torrents:
-            bot.reply_to(message, 'Нет активных торрентов.')
-            return
-        states = [
-            ('downloading', '⬇️', 'загрузка'),
-            ('seeding', '✅', 'раздача'),
-            ('stopped', '⏸️', 'пауза'),
-            ('checking', '🔄', 'проверка'),
-            ('download pending', '⏳', 'в очереди'),
-            ('seed pending', '✅', 'скачан'),
-            ('check pending', '🔄', 'ждёт проверки'),
-        ]
-        lines = []
-        for t in torrents:
-            pct = f"{t.progress:.1f}%"
-            icon, label = next(((i, l) for s, i, l in states if t.status == s), ('❓', str(t.status)))
-            lines.append(f"{icon} {t.name}\n   {pct} · {label}")
-        bot.reply_to(message, '\n\n'.join(lines))
+        _queue(bot, message.chat.id)
     except Exception as e:
         bot.reply_to(message, f'Ошибка: {e}')
+
+
+def _queue(bot, chat, mid=None, page=0):
+    rows = tr.queue_rows()
+    page = max(0, min(page, (len(rows)-1)//5))
+    kb = InlineKeyboardMarkup()
+    lines = [f'📥 Очередь · {len(rows)}']
+    for i, t in enumerate(rows[page*5:page*5+5], page*5+1):
+        hs = t['hash']
+        paused = t['status'] == 'stopped'
+        state = {'downloading': 'загрузка', 'seeding': 'раздача', 'stopped': 'пауза',
+                 'checking': 'проверка'}.get(t['status'], t['status'])
+        bar = int(t['pct']/10)
+        eta = f" · ≈ {max(1, (t['eta']+59)//60)} мин" if t['eta'] else ''
+        lines += ['', f"{i}. {t['name'][:120]} · {state}",
+                  f"{'█'*bar}{'░'*(10-bar)} {t['pct']}% · {_fmt(t['size'])}",
+                  f"⬇ {_fmt(t['speed'])}/с{eta}"]
+        if t['error']:
+            lines.append('⚠️ ' + t['error'][:120])
+        action = 'resume' if paused else 'pause'
+        kb.row(InlineKeyboardButton(f"{i} {'▶' if paused else '⏸'}", callback_data=f'torrent:{action}_{hs}'),
+               InlineKeyboardButton('Файлы', callback_data=f'torrent:list_{hs}'),
+               InlineKeyboardButton('Отменить', callback_data=f'torrent:ask_{hs}'))
+    nav = []
+    for n, label in [(page-1, '⬅'), (page, '🔄 Обновить'), (page+1, '➡')]:
+        if n == page or 0 <= n*5 < len(rows):
+            nav.append(InlineKeyboardButton(label, callback_data=f'torrent:page_{n}'))
+    kb.row(*nav)
+    if mid is None:
+        bot.send_message(chat, '\n'.join(lines), reply_markup=kb)
+    else:
+        bot.edit_message_text('\n'.join(lines), chat, mid, reply_markup=kb)
 
 
 def _cmd_pause(bot, message) -> None:
@@ -123,7 +187,7 @@ def _cmd_pause(bot, message) -> None:
         for t in torrents:
             kb.add(InlineKeyboardButton(
                 f'⏸ {t.name} ({t.progress:.0f}%)',
-                callback_data=f'torrent:pause_{t.id}',
+                callback_data=f'torrent:pause_{tr._hash_of(t)}',
             ))
         kb.add(InlineKeyboardButton('❌ Отмена', callback_data='torrent:close'))
         bot.reply_to(message, 'Выберите торрент для паузы:', reply_markup=kb)
@@ -136,7 +200,7 @@ def _cmd_resume(bot, message) -> None:
         bot.reply_to(message, 'Нет доступа.')
         return
     try:
-        torrents = [t for t in tr.get_all_torrents() if t.status == 'stopped']
+        torrents = [t for t in tr.get_all_torrents() if t.status == 'stopped' and not waiting(tr._hash_of(t))]
         if not torrents:
             bot.reply_to(message, 'Нет остановленных торрентов.')
             return
@@ -144,7 +208,7 @@ def _cmd_resume(bot, message) -> None:
         for t in torrents:
             kb.add(InlineKeyboardButton(
                 f'▶️ {t.name}',
-                callback_data=f'torrent:resume_{t.id}',
+                callback_data=f'torrent:resume_{tr._hash_of(t)}',
             ))
         kb.add(InlineKeyboardButton('❌ Отмена', callback_data='torrent:close'))
         bot.reply_to(message, 'Выберите торрент для возобновления:', reply_markup=kb)
@@ -161,19 +225,68 @@ def _cmd_clear(bot, message) -> None:
         if not torrents:
             bot.reply_to(message, 'Список загрузок уже пуст.')
             return
-        for t in torrents:
-            try:
-                tr.remove_torrent(t.id, delete_data=False)
-            except Exception as e:
-                logger.error(f"Could not remove torrent {t.name}: {e}")
-        # Сбрасываем реестр активных, иначе те же торренты нельзя будет добавить заново
-        tr.clear_active()
-        with _pending_lock:
-            _pending.clear()
-        audit(message.from_user, 'CLEAR_DOWNLOADS', f'{len(torrents)} шт.')
-        bot.reply_to(message, f'Удалено {len(torrents)} торрентов из очереди (файлы сохранены).')
+        _confirm(bot, message.chat.id, message.from_user.id, torrents)
     except Exception as e:
         bot.reply_to(message, f'Ошибка: {e}')
+
+
+def _confirm(bot, chat, uid, torrents):
+    now = time.time()
+    token = secrets.token_hex(8)
+    with _pending_lock:
+        for k, v in list(_confirmations.items()):
+            if v[0] < now:
+                _confirmations.pop(k)
+        _confirmations[token] = (now+120, chat, uid, [tr._hash_of(t) for t in torrents])
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton('Убрать из очереди', callback_data=f'torrent:yes_{token}'),
+           InlineKeyboardButton('Назад', callback_data='torrent:close'))
+    names = '\n'.join(t.name[:90] for t in torrents[:20])
+    bot.send_message(chat, f'Остановить и убрать из очереди ({len(torrents)})?\n{names}\n'
+                           'Файлы останутся на диске. Подтверждение действует 2 минуты.', reply_markup=kb)
+
+
+def _manage(bot, call, data):
+    action, _, value = data.partition('_')
+    chat, mid = call.message.chat.id, call.message.message_id
+    bot.answer_callback_query(call.id)
+    try:
+        if action == 'yes':
+            with _pending_lock:
+                entry = _confirmations.get(value)
+                if not entry or entry[0] < time.time() or entry[1:3] != (chat, call.from_user.id):
+                    bot.send_message(chat, 'Подтверждение устарело или принадлежит другому пользователю.')
+                    return
+                _confirmations.pop(value)
+            ok = 0
+            for hs in entry[3]:
+                try:
+                    control('cancel', hs)
+                    ok += 1
+                except Exception:
+                    logger.exception('Не получилось убрать торрент из очереди')
+            result = f'Убрано из очереди: {ok} из {len(entry[3])}. Файлы сохранены.'
+            audit(call.from_user, 'CLEAR_DOWNLOADS', result)
+            bot.edit_message_text(result, chat, mid)
+            return
+        if action == 'page':
+            _queue(bot, chat, mid, int(value))
+            return
+        if len(value) != 40:
+            raise ValueError('Кнопка устарела. Открой /torrents')
+        if action == 'ask':
+            _confirm(bot, chat, call.from_user.id, [tr.get_client().get_torrent(value)])
+        elif action == 'list':
+            files = tr.get_files(value)
+            from core.textutil import chunks
+            for part in chunks('\n'.join(f"{_fmt(f['size'])} · {f['name']}" for f in files) or 'Нет метаданных'):
+                bot.send_message(chat, part)
+        else:
+            control(action, value)
+            _queue(bot, chat, mid)
+    except Exception as e:
+        if 'message is not modified' not in str(e):
+            bot.send_message(chat, f'⚠️ {e}')
 
 
 # ── incoming torrent file ─────────────────────────────────────────────────────
@@ -188,7 +301,7 @@ def _handle_torrent_file(bot, message) -> None:
         # (может содержать «../») и совпадает у одинаковых файлов от разных людей
         offer_torrent_bytes(bot, message.chat.id, message.from_user,
                             bot.download_file(file_info.file_path),
-                            reply_to=message.message_id, key=message.message_id)
+                            reply_to=message.message_id, key=_new_key())
     except Exception as e:
         logger.error(f'Error handling torrent file: {e}', exc_info=True)
         bot.reply_to(message, f'Ошибка при обработке файла: {e}')
@@ -275,7 +388,7 @@ def _offer_torrent_path(bot, chat_id: int, user, tmp_path: str, key: int, reply_
     )
     with _pending_lock:
         _pending[key] = {
-            'torrent_id': torrent.id,
+            'torrent_id': tr._hash_of(torrent),
             'file_hash': file_hash,
             'name': torrent.name,
             'size': torrent.total_size,
@@ -283,13 +396,14 @@ def _offer_torrent_path(bot, chat_id: int, user, tmp_path: str, key: int, reply_
             'chat_id': chat_id,
             'menu_msg_id': sent.message_id,
         }
+    _save_pending()
     audit(user, 'TORRENT_ADD', f'{torrent.name} ({size_str})')
 
 
 def _duplicate_text(torrent) -> str:
     """Торрент уже есть в Transmission — его не трогаем, просто объясняем."""
     with _pending_lock:
-        waiting = any(p['torrent_id'] == torrent.id for p in _pending.values())
+        waiting = any(p['torrent_id'] == tr._hash_of(torrent) for p in _pending.values())
     if waiting:
         return '⚠️ Этот торрент уже добавлен и ждёт выбора папки — выбери её в сообщении выше.'
     try:
@@ -305,7 +419,7 @@ def _handle_magnet(bot, message) -> None:
     if not is_authorized(message.from_user.id):
         return
     offer_magnet(bot, message.chat.id, message.from_user, message.text.strip(),
-                 key=message.message_id, reply_to=message.message_id)
+                 key=_new_key(), reply_to=message.message_id)
 
 
 def offer_magnet(bot, chat_id: int, user, magnet: str,
@@ -331,7 +445,7 @@ def offer_magnet(bot, chat_id: int, user, magnet: str,
         )
         with _pending_lock:
             _pending[key] = {
-                'torrent_id': torrent.id,
+                'torrent_id': tr._hash_of(torrent),
                 'file_hash': file_hash,
                 'name': torrent.name or 'magnet',
                 'size': 0,
@@ -339,6 +453,7 @@ def offer_magnet(bot, chat_id: int, user, magnet: str,
                 'chat_id': chat_id,
                 'menu_msg_id': sent.message_id,
             }
+        _save_pending()
         audit(user, 'TORRENT_ADD', f'magnet: {torrent.name or magnet[:60]}')
         logger.info(f'Magnet added (paused): {torrent.name}')
     except tr.DuplicateTorrentError as e:
@@ -356,6 +471,18 @@ def _callback(bot, call) -> None:
         return
 
     data = call.data[len('torrent:'):]
+
+    if data.startswith(('yes_', 'page_', 'list_', 'ask_', 'pause_', 'resume_')):
+        _manage(bot, call, data)
+        return
+    if data.startswith(('dest_', 'reject_', 'fsel_', 'fpg_', 'fgo_', 'fall_', 'fnone_')):
+        key = int(data.split('_')[1])
+        with _pending_lock:
+            item = _pending.get(key)
+            if (not item or item['chat_id'] != call.message.chat.id
+                    or item['menu_msg_id'] != call.message.message_id or item.get('starting')):
+                bot.answer_callback_query(call.id, 'Запрос устарел или уже выполняется')
+                return
 
     if data == 'close':
         bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -385,6 +512,8 @@ def _callback(bot, call) -> None:
         pending.update({'folder': folder, 'location': location, 'ts': time.time()})
 
         try:
+            from services.health import check_target
+            check_target(location)
             tr.set_location(pending['torrent_id'], location)
         except Exception as e:
             bot.answer_callback_query(call.id, f'Ошибка: {e}')
@@ -396,6 +525,7 @@ def _callback(bot, call) -> None:
             pending['files'] = files
             pending['wanted'] = {f['id'] for f in files}
             pending['page'] = 0
+            _save_pending()
             bot.edit_message_text(
                 f"📥 {pending['name']}\n📁 Папка: {folder}\n\n"
                 f"Что скачивать? Сними галочки с ненужного:",
@@ -449,34 +579,14 @@ def _callback(bot, call) -> None:
 
     elif data.startswith('reject_'):
         msg_id = int(data[7:])
-        with _pending_lock:
-            pending = _pending.pop(msg_id, None)
-        if pending:
-            try:
-                tr.remove_torrent(pending['torrent_id'], delete_data=False)
-            except Exception:
-                pass
-            audit(call.from_user, 'TORRENT_CANCEL', pending['name'])
+        try:
+            control('cancel', item['torrent_id'])
+        except Exception as e:
+            bot.answer_callback_query(call.id, f'Ошибка: {e}'[:180])
+            return
+        audit(call.from_user, 'TORRENT_CANCEL', item['name'])
         bot.answer_callback_query(call.id, 'Загрузка отменена')
         bot.delete_message(call.message.chat.id, call.message.message_id)
-
-    elif data.startswith('pause_'):
-        torrent_id = int(data[6:])
-        try:
-            tr.pause_torrent(torrent_id)
-            bot.answer_callback_query(call.id, '⏸ Остановлен')
-            bot.delete_message(call.message.chat.id, call.message.message_id)
-        except Exception as e:
-            bot.answer_callback_query(call.id, f'Ошибка: {e}')
-
-    elif data.startswith('resume_'):
-        torrent_id = int(data[7:])
-        try:
-            tr.resume_torrent(torrent_id)
-            bot.answer_callback_query(call.id, '▶️ Возобновлён')
-            bot.delete_message(call.message.chat.id, call.message.message_id)
-        except Exception as e:
-            bot.answer_callback_query(call.id, f'Ошибка: {e}')
 
 
 # ── file selection ────────────────────────────────────────────────────────────
@@ -519,6 +629,7 @@ def _peek(bot, call, msg_id: int) -> dict | None:
 
 
 def _refresh_files_kb(bot, call, msg_id: int, pending: dict) -> None:
+    _save_pending()
     try:
         bot.edit_message_reply_markup(
             call.message.chat.id, call.message.message_id,
@@ -611,7 +722,9 @@ def _launch(bot, call, msg_id: int, pending: dict) -> bool:
 
     # Место проверяем на диске выбранной папки — папки могут быть на разных дисках
     try:
-        if need and os.path.isdir(location):
+        from services.health import check_target
+        check_target(location)
+        if need:
             free = psutil.disk_usage(location).free
             if free < need:
                 bot.answer_callback_query(
@@ -621,7 +734,8 @@ def _launch(bot, call, msg_id: int, pending: dict) -> bool:
                 )
                 return False
     except OSError:
-        pass
+        bot.answer_callback_query(call.id, 'Диск недоступен. Проверь /health', show_alert=True)
+        return False
 
     try:
         if files:
@@ -631,10 +745,15 @@ def _launch(bot, call, msg_id: int, pending: dict) -> bool:
     except Exception as e:
         bot.answer_callback_query(call.id, f'Ошибка: {e}')
         return False
+    tr._watch_add(pending['torrent_id'], call.message.chat.id, pending['file_hash'], pending['name'])
     tr.mark_active(pending['file_hash'])
 
     with _pending_lock:
         _pending.pop(msg_id, None)
+        try:
+            _save_pending()
+        except OSError:
+            logger.exception('Pending list not saved')
 
     detail = f"{pending['name']} → {folder}"
     if files:
@@ -691,7 +810,8 @@ def _free_h(n: int) -> str:
 
 def _dir_size(path: str) -> int:
     total = 0
-    for root, _, files in os.walk(path):
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d != '.disper-trash']
         for f in files:
             try:
                 total += os.path.getsize(os.path.join(root, f))

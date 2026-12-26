@@ -26,6 +26,7 @@ _CAPTCHA_TRIES = 3
 
 def register(bot) -> None:
     bot.message_handler(commands=['follow'])(lambda m: _cmd_follow(bot, m))
+    bot.message_handler(commands=['calendar', 'gaps'])(lambda m: _schedule(bot, m))
     bot.message_handler(commands=['series'])(lambda m: _cmd_series(bot, m))
     bot.message_handler(commands=['lostfilm'])(lambda m: _cmd_lostfilm(bot, m))
     bot.callback_query_handler(func=lambda c: c.data.startswith('ser:'))(
@@ -232,13 +233,17 @@ def _series_view() -> tuple[str, InlineKeyboardMarkup]:
     subs = series.list_subs()
     kb = InlineKeyboardMarkup()
     who = lostfilm.logged_in_as()
-    account = f'🔑 LostFilm: вход выполнен ({who})' if who else '⚠️ LostFilm: вход не выполнен — /lostfilm'
+    account = f'🔑 LostFilm: сохранён аккаунт ({who})' if who else '⚠️ LostFilm: вход не выполнен — /lostfilm'
     if not subs:
         return (f'📺 Подписок пока нет.\nПодписаться: /follow Название сериала\n\n{account}', kb)
     lines = ['📺 Подписки на сериалы (LostFilm):\n']
     for s in subs:
         have = series.code(s['season'], s['episode']) if s['season'] else 'пока ничего'
-        lines.append(f'• {series.display(s)} — есть до {have}')
+        key = _short_key(s['key'])
+        lines.append(f"{'⏸' if s.get('paused') else '•'} {series.display(s)} — отслеживаю после {have}")
+        kb.row(InlineKeyboardButton(('▶ ' if s.get('paused') else '⏸ ') + series.display(s)[:30],
+                                    callback_data='ser:toggle_' + key),
+               InlineKeyboardButton(s.get('quality') or _quality_text(), callback_data='ser:q_' + key))
         kb.add(InlineKeyboardButton(f'❌ Отписаться: {series.display(s)[:40]}',
                                     callback_data=f"ser:un_{_short_key(s['key'])}"))
     lines.append(f'\nПроверяю новинки каждые {config.SERIES_CHECK_MINUTES} мин.\n{account}')
@@ -407,6 +412,24 @@ def _callback(bot, call) -> None:
             pass
         _thread(series.download_season, bot, chat_id, pick['shows'][int(i)], eps, name='SeriesSeason')
 
+    elif data.startswith(('toggle_', 'q_', 'set_')):
+        action, key, *args = data.split('_')
+        target = next((s for s in series.list_subs() if _short_key(s['key']) == key), None)
+        bot.answer_callback_query(call.id)
+        if not target:
+            return
+        if action == 'q':
+            kb = InlineKeyboardMarkup()
+            for q in (*series.QUALITIES, ''):
+                kb.add(InlineKeyboardButton(q or 'Как в настройках', callback_data=f'ser:set_{key}_{q}'))
+            _edit(bot, chat_id, msg_id, 'Качество · ' + series.display(target), kb)
+            return
+        if action == 'toggle':
+            series.configure(target['key'], 'paused', not target.get('paused', False))
+        else:
+            series.configure(target['key'], 'quality', args[0])
+        _edit(bot, chat_id, msg_id, *_series_view())
+
     elif data.startswith('un_'):
         short = data[len('un_'):]
         target = next((s for s in series.list_subs() if _short_key(s['key']) == short), None)
@@ -465,3 +488,33 @@ def _edit(bot, chat_id: int, message_id: int, text: str, kb=None) -> None:
     except Exception as e:
         if 'message is not modified' not in str(e):
             logger.warning(f'edit_message_text failed: {e}')
+
+
+def _schedule(bot, message):
+    if not is_authorized(message.from_user.id):
+        return
+    calendar = message.text.startswith('/calendar')
+    status = bot.reply_to(message, '⏳ Сверяю подписки с LostFilm…')
+
+    def gather():
+        from core.textutil import chunks
+        events, issues = [], []
+        for sub in series.list_subs():
+            name = series.display(sub)
+            try:
+                info = series.inspect_show(sub)
+                if calendar:
+                    for e in info['upcoming']:
+                        events.append(f"{e['date']} · {name} · {series.code(e['season'], e['episode'])}")
+                elif info['missing']:
+                    events.append(f"{name} · {len(info['missing'])} из {info['total']}: "
+                                  + ', '.join(info['missing'][:32]) + ('…' if len(info['missing']) > 32 else ''))
+            except Exception:
+                issues.append('Не удалось проверить ' + name)
+        header = '🗓 Анонсы LostFilm' if calendar else '🔍 Не найдены на диске по именам SxxExx'
+        parts = list(chunks('\n'.join([header, *(sorted(events) or ['Нет данных для показа']), *issues])))
+        _edit(bot, message.chat.id, status.message_id, parts[0])
+        for part in parts[1:]:
+            bot.send_message(message.chat.id, part)
+
+    _thread(gather, name='SeriesCalendar')

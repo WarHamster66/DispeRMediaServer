@@ -1,7 +1,6 @@
 """System metrics: CPU, RAM, disk, temperature, network, services, logs."""
 import logging
 import os
-import re
 import subprocess
 
 import psutil
@@ -16,9 +15,7 @@ def get_uptime() -> str:
 
 
 def get_cpu_load() -> str:
-    load = os.getloadavg()
-    pct = load[0] * 100 / os.cpu_count()
-    return f"💻 CPU: {pct:.1f}%"
+    return f"💻 CPU: {psutil.cpu_percent(interval=0.25):.1f}%"
 
 
 def get_memory_usage() -> str:
@@ -36,42 +33,40 @@ def get_disk_usage() -> str:
     )
 
 
-def get_cpu_temperature() -> str:
+def temperatures():
     try:
-        output = subprocess.check_output(['sensors'], stderr=subprocess.DEVNULL).decode()
-        for line in output.splitlines():
-            if 'temp1' in line:
-                temp = float(line.split(':')[1].split()[0].replace('+', '').replace('°C', ''))
-                if temp <= 50:
-                    status = '✅ OK'
-                elif temp <= 70:
-                    status = '⚠️ WARNING'
-                else:
-                    status = '🔥 CRITICAL'
-                return f"🌡️ CPU: {temp}°C ({status})"
-        return "🌡️ CPU температура: недоступна"
-    except Exception as e:
-        return f"🌡️ CPU температура: ошибка ({e})"
+        sensors = psutil.sensors_temperatures()
+    except (AttributeError, OSError):
+        return {}
+    values = {}
+    packages, cores = [], []
+    for chip, rows in sensors.items():
+        for row in rows:
+            if row.current is None:
+                continue
+            label = row.label.lower()
+            if chip.startswith(('coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal')):
+                cores.append(row.current)
+                if label.startswith(('package', 'tdie', 'tctl')):
+                    packages.append(row.current)
+            if chip.startswith('nvme') and label == 'composite':
+                values['NVMe'] = max(values.get('NVMe', -273), row.current)
+            if chip.startswith('drivetemp'):
+                values['SATA'] = max(values.get('SATA', -273), row.current)
+    if packages or cores:
+        values['CPU'] = max(packages or cores)
+    return values
+
+
+def get_cpu_temperature() -> str:
+    t = temperatures().get('CPU')
+    return f'🌡️ CPU: {t:g} °C' if t is not None else '🌡️ Датчик CPU недоступен'
 
 
 def get_hdd_temperature() -> str:
-    """Температура накопителя через lm-sensors (без root).
-
-    Для NVMe в выводе `sensors` обычно есть строка 'Composite'. Для SATA-дисков
-    с hwmon — 'temp1'. smartctl не используем, т.к. он требует root.
-    """
-    try:
-        output = subprocess.check_output(['sensors'], stderr=subprocess.DEVNULL).decode()
-    except Exception:
-        return "💿 Температура диска: недоступна"
-
-    for key, label in (('composite', 'NVMe'), ('drivetemp', 'HDD')):
-        for line in output.splitlines():
-            if key in line.lower() and '°c' in line.lower():
-                m = re.search(r'([+-]?\d+\.?\d*)\s*°C', line)
-                if m:
-                    return f"💿 {label}: {float(m.group(1)):.0f}°C"
-    return "💿 Температура диска: недоступна"
+    data = temperatures()
+    return '💿 ' + ' · '.join(f'{k}: {data[k]:g} °C' if k in data else f'{k}: нет данных'
+                            for k in ('NVMe', 'SATA'))
 
 
 def get_wifi_signal() -> str:
@@ -149,7 +144,8 @@ def get_media_stats() -> str:
             continue
         count = 0
         total = 0
-        for root, _, files in os.walk(folder_path):
+        for root, dirs, files in os.walk(folder_path):
+            dirs[:] = [d for d in dirs if d != '.disper-trash']
             for f in files:
                 try:
                     total += os.path.getsize(os.path.join(root, f))

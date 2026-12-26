@@ -64,8 +64,8 @@ def get_report_config() -> dict:
 
 def _save_config() -> None:
     try:
-        with open(config.REPORT_CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(_cfg, f, ensure_ascii=False, indent=4)
+        from core.storage import save_json
+        save_json(config.REPORT_CONFIG_FILE, _cfg)
     except Exception as e:
         logger.error(f'Could not save report config: {e}')
 
@@ -177,6 +177,7 @@ def _callback(bot, call) -> None:
     data = call.data[len('report:'):]
     cfg = get_report_config()
 
+    bot.answer_callback_query(call.id)
     if data.startswith('toggle_'):
         key = data[7:]
         if key in cfg['REPORT_SETTINGS']:
@@ -202,7 +203,7 @@ def _step_set_time(bot, message) -> None:
     if not is_authorized(message.from_user.id):
         return
     try:
-        parsed = datetime.strptime(message.text.strip(), '%H:%M')
+        parsed = datetime.strptime((message.text or '').strip(), '%H:%M')
         cfg = get_report_config()
         cfg['REPORT_TIME'] = parsed.strftime('%H:%M')
         _save_config()

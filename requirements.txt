@@ -5,3 +5,4 @@ psutil
 pytz
 python-dotenv
 PySocks
+aiohttp>=3.10,<4

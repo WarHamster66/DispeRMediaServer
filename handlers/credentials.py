@@ -5,6 +5,7 @@
 проверяет вызывающий.
 """
 import logging
+from telebot.types import ForceReply
 from typing import Callable
 
 from core import config, envfile, steps
@@ -29,7 +30,31 @@ def ask(bot, chat_id: int, chat_type: str, user_id: int, *, site: str, login_pro
                                     'Передумал — отправь любую команду.')
     bot.clear_step_handler_by_chat_id(chat_id)  # не копим ожидания от прошлых шагов
     flow = dict(site=site, keys=keys, on_saved=on_saved, check=check, comment=comment, user_id=user_id)
-    steps.wait_reply(bot, msg, lambda m: _login(bot, m, flow))
+    _wait_login(bot, msg, flow)
+
+
+def _expired(bot, message):
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+        note = ''
+    except Exception:
+        note = ' Удали сообщение вручную.'
+    bot.send_message(message.chat.id, 'Ввод данных истёк. Начни вход заново.' + note)
+
+
+def _wait_login(bot, msg, flow):
+    steps.wait_reply(bot, msg, lambda m: _login(bot, m, flow), on_expire=lambda m: _expired(bot, m))
+
+
+def _secret_reply(m):
+    parent = getattr(m, 'reply_to_message', None)
+    return bool(m.chat.type == 'private' and parent and getattr(parent.from_user, 'is_bot', False)
+                and (parent.text or '').startswith('🔑 Теперь пароль от '))
+
+
+def register(bot):
+    # Ответ на старый ForceReply даже после перезапуска не должен попасть в поиск.
+    bot.message_handler(func=_secret_reply, content_types=['text'])(lambda m: _expired(bot, m))
 
 
 def _login(bot, message, flow: dict) -> None:
@@ -42,18 +67,26 @@ def _login(bot, message, flow: dict) -> None:
     error = flow['check'](text) if text else 'Пусто — пришли ещё раз:'
     if error:
         msg = bot.reply_to(message, error)
-        steps.wait_reply(bot, msg, lambda m: _login(bot, m, flow))
+        _wait_login(bot, msg, flow)
         return
     msg = bot.reply_to(message, f"🔑 Теперь пароль от {flow['site']}.\n"
-                                'Сообщение с паролем сразу удалю из чата.')
-    steps.wait_reply(bot, msg, lambda m: _password(bot, m, flow, text))
+                                'Ответь на это сообщение в течение 5 минут. Ответ удалю.',
+                       reply_markup=ForceReply(selective=True))
+
+    def receive(m):
+        if getattr(getattr(m, 'reply_to_message', None), 'message_id', None) != msg.message_id:
+            if (m.text or '').startswith('/'):
+                bot.process_new_messages([m])
+            else:
+                _expired(bot, m)
+            return
+        _password(bot, m, flow, text)
+
+    steps.wait_reply(bot, msg, receive, on_expire=lambda m: _expired(bot, m))
 
 
 def _password(bot, message, flow: dict, login: str) -> None:
     password = (message.text or '').strip()
-    if password.startswith('/'):
-        bot.process_new_messages([message])
-        return
     if message.from_user.id != flow['user_id']:
         return
     chat_id = message.chat.id

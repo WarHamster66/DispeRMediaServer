@@ -93,6 +93,19 @@ class Recovery(unittest.TestCase):
         self.assertEqual(rt.logged_in_as(), 'Tester')
         self.solve.assert_not_called()
 
+    def test_renewal_network_failure_can_retry(self):
+        self.request.side_effect = [EXPIRED, rt.requests.Timeout(), rt.requests.Timeout(), rt.requests.Timeout(),
+                                    response('form'), SIGNED_IN, SIGNED_IN]
+        with patch.object(rt.time, 'sleep'):
+            with self.assertRaisesRegex(rt.RuTrackerError, 'минуту'):
+                rt.search('film')
+            self.assertTrue(rt.ready())
+            with self.assertRaisesRegex(rt.RuTrackerError, 'минуту'):
+                rt.search('film')
+            rt._state['retry_after'] = 1
+            self.assertEqual(rt.search('film'), [])
+            self.assertNotIn('retry_after', rt._state)
+
     def test_solver_deadlines(self):
         with patch.object(fs.socks_bridge, 'browser_proxy', return_value=None), \
                 patch.object(fs._session, 'post') as post:

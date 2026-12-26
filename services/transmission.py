@@ -50,7 +50,8 @@ class DuplicateTorrentError(Exception):
 
 # snapshot of hashes + add must be atomic, or two simultaneous adds of the same
 # torrent would both look "new"
-_add_lock = threading.Lock()
+_add_lock = threading.RLock()
+_monitors = {}
 
 
 def _known_hashes(tc) -> set[str]:
@@ -155,33 +156,74 @@ def _seed_add(hs: str, name: str, hours: float) -> None:
         _seed_save(data)
 
 
-def cleanup_seeding() -> int:
-    """Убрать из Transmission торренты, у которых вышел срок раздачи (файлы остаются)."""
-    with _watch_lock:
-        data = _seed_load()
-    due = [hs for hs, v in data.items() if v.get('until', 0) <= time.time()]
-    if not due:
-        return 0
-    tc = get_client()
-    present = {_hash_of(t) for t in tc.get_torrents(arguments=['id', 'hashString'])}
-    removed = 0
-    for hs in due:
-        if hs in present:
-            try:
-                tc.remove_torrent(hs, delete_data=False)
-                removed += 1
-                logger.info(f"Seeding finished, removed from Transmission: {data[hs].get('name', hs)}")
-            except Exception as e:
-                logger.warning(f'Could not remove seeded torrent {hs}: {e}')
-                continue  # попробуем в следующий раз
-        data.pop(hs, None)  # убран или его уже удалили вручную
+def _forget_seed(hs):
     with _watch_lock:
         current = _seed_load()
-        for hs in due:
-            if hs not in data:
-                current.pop(hs, None)
-        _seed_save(current)
+        if current.pop(hs, None) is not None:
+            _seed_save(current)
+
+
+def cleanup_seeding() -> int:
+    with _watch_lock:
+        due = {k: v for k, v in _seed_load().items() if v['until'] <= time.time()}
+    removed = 0
+    for hs, entry in due.items():
+        with _add_lock:
+            with _watch_lock:
+                if _seed_load().get(hs) != entry:
+                    continue
+            try:
+                tc = get_client()
+                try:
+                    t = tc.get_torrent(hs)
+                except KeyError:
+                    _forget_seed(hs)
+                    continue
+                if _is_complete(t) and _left_bytes(t) == 0:
+                    tc.remove_torrent(hs, delete_data=False)
+                    removed += 1
+                    logger.info("Seeding finished: %s", t.name)
+                _forget_seed(hs)
+            except Exception as e:
+                logger.warning('Seeding cleanup: %s', e)
     return removed
+
+
+def remove_from_queue(hs, only_pending=False):
+    """Remove only this infohash, preserving files, including partial ones."""
+    with _add_lock:
+        tc = get_client()
+        try:
+            t = tc.get_torrent(hs)
+        except KeyError:
+            pass
+        else:
+            if only_pending and t.status != 'stopped':
+                return False
+            tc.remove_torrent(hs, delete_data=False)
+        with _watch_lock:
+            event = _monitors.pop(hs, None)
+            if event:
+                event.set()
+            info = _load_watch().get(hs)
+        if info:
+            mark_done(info['file_hash'])
+        _watch_remove(hs)
+        _forget_seed(hs)
+        return True
+
+
+def queue_rows():
+    rows = []
+    for t in get_all_torrents():
+        left = _left_bytes(t)
+        size = _wanted_size(t)
+        speed = t.rate_download or 0
+        rows.append(dict(hash=_hash_of(t), name=t.name, status=getattr(t.status, 'value', t.status),
+                         size=size, left=left, pct=round(100 * (size - left) / size, 1) if size else 0,
+                         speed=speed, eta=int(left / speed) if speed else None,
+                         error=_local_error(t)))
+    return rows
 
 
 def resume_monitoring(bot) -> int:
@@ -189,6 +231,9 @@ def resume_monitoring(bot) -> int:
     with _watch_lock:
         watch = _load_watch()
     for key, info in watch.items():
+        with _watch_lock:
+            if key in _monitors:
+                continue
         chat_id = info.get('chat_id') or config.CHAT_ID
         file_hash = info.get('file_hash') or key
         mark_active(file_hash)
@@ -203,7 +248,7 @@ def resume_monitoring(bot) -> int:
 
 
 def _hash_of(torrent) -> str:
-    return getattr(torrent, 'hashString', None) or getattr(torrent, 'hash_string', '') or ''
+    return getattr(torrent, 'hash_string', None) or getattr(torrent, 'hashString', '') or ''
 
 
 def _wanted_size(torrent) -> int:
@@ -236,7 +281,8 @@ def _is_complete(torrent) -> bool:
         return _left_bytes(torrent) == 0
     # Скачан целиком, но стоит на паузе (например, поставили паузу на 100%)
     done = getattr(torrent, 'percent_done', 0) or 0
-    return torrent.status == 'stopped' and done >= 1.0 and _wanted_size(torrent) > 0
+    return (torrent.status == 'stopped' and done >= 1.0 and _wanted_size(torrent) > 0
+            and _left_bytes(torrent) == 0)
 
 
 def _safe_send(bot, chat_id: int, text: str) -> None:
@@ -247,29 +293,25 @@ def _safe_send(bot, chat_id: int, text: str) -> None:
 
 
 def add_torrent_file(file_path: str):
-    """Add a .torrent file PAUSED and check disk space.
+    """Add a .torrent file PAUSED.
 
     The torrent is left paused so the caller can ask the user which folder to
     download into (see set_location) before starting it.
-    Raises InsufficientSpaceError if there is not enough free space.
     """
     tc = get_client()
     with _add_lock:
         known = _known_hashes(tc)
         with open(file_path, 'rb') as f:
             torrent = tc.add_torrent(f, paused=True, download_dir=config.DOWNLOAD_DIR)
+        if _hash_of(torrent) not in known:
+            _forget_seed(_hash_of(torrent))
 
     time.sleep(0.5)
-    torrent = tc.get_torrent(torrent.id)
+    torrent = tc.get_torrent(_hash_of(torrent) or torrent.id)
     if _hash_of(torrent) in known:
         raise DuplicateTorrentError(torrent)
 
-    if torrent.total_size > 0:
-        free = psutil.disk_usage(config.DOWNLOAD_DIR).free
-        if free < torrent.total_size:
-            tc.remove_torrent(torrent.id, delete_data=False)
-            raise InsufficientSpaceError(torrent.total_size, free)
-
+    # Проверим место после выбора папки и конкретных файлов.
     return torrent
 
 
@@ -280,6 +322,8 @@ def add_magnet(magnet_link: str):
     with _add_lock:
         known = _known_hashes(tc)
         torrent = tc.add_torrent(magnet_link, paused=True, download_dir=config.DOWNLOAD_DIR)
+        if _hash_of(torrent) not in known:
+            _forget_seed(_hash_of(torrent))
     if _hash_of(torrent) in known:
         raise DuplicateTorrentError(tc.get_torrent(torrent.id))
     return torrent
@@ -300,6 +344,11 @@ def _pick_files(torrent, want) -> tuple[list[int], list[int], int]:
 
 
 def want_more_files(torrent, want) -> bool:
+    with _add_lock:
+        return _extend(torrent, want)
+
+
+def _extend(torrent, want) -> bool:
     """Докачать файлы из торрента, который уже есть в Transmission.
 
     False — все эти файлы уже выбраны (качаются или скачаны).
@@ -336,8 +385,10 @@ def add_and_start(source: bytes | str, location: str, want=None):
     with _add_lock:
         known = _known_hashes(tc)
         torrent = tc.add_torrent(source, paused=True, download_dir=location)
+        if _hash_of(torrent) not in known:
+            _forget_seed(_hash_of(torrent))
     time.sleep(0.5)
-    torrent = tc.get_torrent(torrent.id)
+    torrent = tc.get_torrent(_hash_of(torrent) or torrent.id)
     if _hash_of(torrent) in known:
         raise DuplicateTorrentError(torrent)
     size = torrent.total_size or 0
@@ -407,21 +458,40 @@ def remove_torrent(torrent_id: int, delete_data: bool = False) -> None:
     get_client().remove_torrent(torrent_id, delete_data=delete_data)
 
 
+def watch(bot, chat_id, message_id, hs, file_hash, name):
+    with _add_lock:
+        _watch_add(hs, chat_id, file_hash, name)
+        mark_active(file_hash)
+        start_monitoring(bot, chat_id, message_id, hs, file_hash)
+
+
 def start_monitoring(bot, chat_id: int, message_id: int | None, torrent_id, file_hash: str) -> None:
     """Start a daemon thread that monitors torrent progress and edits the status message.
 
     torrent_id — числовой id или hashString. message_id может быть None
     (тогда прогресс не редактируется, приходят только итоговые сообщения).
     """
+    with _watch_lock:
+        if torrent_id in _monitors:
+            return
+        stop = _monitors[torrent_id] = threading.Event()
+
+    def run():
+        try:
+            _monitor_loop(bot, chat_id, message_id, torrent_id, file_hash, stop)
+        finally:
+            with _watch_lock:
+                if _monitors.get(torrent_id) is stop:
+                    _monitors.pop(torrent_id, None)
+
     t = threading.Thread(
-        target=_monitor_loop,
-        args=(bot, chat_id, message_id, torrent_id, file_hash),
+        target=run,
         daemon=True,
     )
     t.start()
 
 
-def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_hash: str) -> None:
+def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_hash: str, stop) -> None:
     """Следит за торрентом, пока он не докачается или его не удалят.
 
     Мониторинг больше не «сдаётся»: при долгом отсутствии прогресса или
@@ -440,12 +510,14 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
     error_notified = False
     key = torrent_id  # после первого ответа заменим на стабильный hashString
 
-    while True:
+    while not stop.is_set():
         try:
             tc = get_client()
             torrent = tc.get_torrent(key)
             conn_errors = 0
         except Exception as e:
+            if stop.is_set():
+                return
             # Торрент удалили (например, через /clear_downloads) — мониторить нечего
             if 'not found' in str(e).lower():
                 logger.info(f"Torrent {key} removed — monitoring stopped")
@@ -460,9 +532,11 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
                 _safe_send(bot, chat_id,
                            "⚠️ Transmission не отвечает ~5 минут. Продолжаю следить "
                            "за загрузкой — проверь /torrents")
-            time.sleep(30 if conn_errors < 10 else 300)
+            stop.wait(30 if conn_errors < 10 else 300)
             continue
 
+        if stop.is_set():
+            return
         hs = _hash_of(torrent)
         if hs and key != hs:
             key = hs
@@ -482,6 +556,15 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
             elif not err:
                 error_notified = False
 
+            if torrent.status == 'stopped':
+                if prev_progress != 'pause' and message_id is not None:
+                    try:
+                        bot.edit_message_text(f'⏸ {torrent.name} · пауза · /resume', chat_id, message_id)
+                    except Exception:
+                        pass
+                prev_progress = 'pause'
+                stop.wait(15)
+                continue
             size = _wanted_size(torrent)
             # Процент — из точных байтов: torrent.progress в transmission-rpc
             # округлён до сотых, и 99.996% у раздачи на 49 ГБ (ещё ~2 МБ)
@@ -490,7 +573,7 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
             pct = 100.0 * (size - left) / size if size else torrent.percent_done * 100
             # Всё скачано, но Transmission ещё не закончил: проверяет данные или
             # переименовывает .part (обычно секунды)
-            finishing = left == 0
+            finishing = left == 0 and size > 0
             if finishing:
                 progress = 'finishing'
                 text = (
@@ -509,7 +592,9 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
                     f"🚀 Загрузка: {_fmt_speed(torrent.rate_download)}  "
                     f"📤 Отдача: {_fmt_speed(torrent.rate_upload)}"
                 )
-                if pct >= 99:
+                if not size:
+                    text = f'🧲 {torrent.name} · жду информацию о файлах…'
+                elif pct >= 99:
                     text += "\nОстались последние куски — они часто приходят медленнее, это нормально."
 
             # «Есть прогресс» — по байтам: у больших раздач 1% — это сотни МБ,
@@ -548,7 +633,7 @@ def _monitor_loop(bot, chat_id: int, message_id: int | None, torrent_id, file_ha
             logger.error(f"Error in monitor loop for torrent {key}: {e}")
             finishing = False
 
-        time.sleep(15 if finishing else intervals[interval_idx])
+        stop.wait(15 if finishing else intervals[interval_idx])
 
 
 def _on_complete(bot, chat_id: int, message_id: int | None, torrent, file_hash: str, tc) -> None:
@@ -613,7 +698,8 @@ def _on_complete(bot, chat_id: int, message_id: int | None, torrent, file_hash: 
 
 def _dir_size(path: str) -> int:
     total = 0
-    for root, _, files in os.walk(path):
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d != '.disper-trash']
         for f in files:
             try:
                 total += os.path.getsize(os.path.join(root, f))

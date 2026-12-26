@@ -150,6 +150,8 @@ def _cmd_help(bot, message) -> None:
         '/rutracker — аккаунт и вход на RuTracker\n\n'
         '📺 Сериалы (LostFilm)\n'
         '/follow — подписаться: новые серии качаются сами\n'
+        '/calendar — даты выхода серий\n'
+        '/gaps — отсутствие серий на диске\n'
         '/series — мои подписки\n'
         '/lostfilm — аккаунт и вход на LostFilm (нужно для скачивания)\n\n'
         '🎬 Торренты\n'
@@ -159,6 +161,8 @@ def _cmd_help(bot, message) -> None:
         '/resume — возобновить\n'
         '/clear_downloads — очистить очередь Transmission\n\n'
         '📊 Система\n'
+        '/health — состояние сервисов\n'
+        '/trash — восстановить из корзины\n'
         '/report — полный отчёт о сервере\n'
         '/configure — настроить содержимое отчёта\n'
         '/uptime — время работы\n'
@@ -182,6 +186,7 @@ def _cmd_help(bot, message) -> None:
     if is_admin(message.from_user.id):
         text += (
             '\n👑 Администратор\n'
+            '/panel — вход в веб-панель (в личке)\n'
             '/reboot — перезагрузить сервер (с подтверждением)\n'
             '/update — обновить бота с GitHub и перезапустить\n'
             '/audit — журнал действий (кто что удалил/добавил)\n'

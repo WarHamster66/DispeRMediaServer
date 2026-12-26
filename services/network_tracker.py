@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import psutil
 
 from core import config
+from core.storage import save_json
 
 logger = logging.getLogger(__name__)
 
@@ -111,8 +112,7 @@ def save_network_data() -> None:
                 history = json.load(f)
 
         history.append(entry)
-        with open(config.NETWORK_FILE, 'w') as f:
-            json.dump(history[-_MAX_HISTORY:], f)
+        save_json(config.NETWORK_FILE, history[-_MAX_HISTORY:])
 
     except Exception as e:
         logger.error(f"Error saving network data: {e}")

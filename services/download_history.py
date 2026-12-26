@@ -2,6 +2,8 @@
 import json
 import logging
 import os
+import threading
+from core.storage import save_json
 from datetime import datetime
 
 from core import config
@@ -9,17 +11,18 @@ from core import config
 logger = logging.getLogger(__name__)
 
 _MAX_ENTRIES = 500
+_lock = threading.Lock()
 
 
 def record_download(name: str, size_bytes: int, download_dir: str) -> None:
-    history = _load()
-    history.append({
+    entry = {
         'name': name,
         'size': size_bytes,
         'dir': download_dir,
         'completed_at': datetime.now().isoformat(),
-    })
-    _save(history[-_MAX_ENTRIES:])
+    }
+    with _lock:
+        _save((_load() + [entry])[-_MAX_ENTRIES:])
 
 
 def get_history(limit: int = 20) -> list[dict]:
@@ -50,8 +53,7 @@ def _load() -> list[dict]:
 
 def _save(data: list[dict]) -> None:
     try:
-        with open(config.HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        save_json(config.HISTORY_FILE, data)
     except Exception as e:
         logger.error(f"Could not save download history: {e}")
 

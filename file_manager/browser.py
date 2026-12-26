@@ -1,6 +1,7 @@
 """File browser — view and delete individual files (replaces disperDIR)."""
 import logging
 import os
+from services import trash
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -113,12 +114,12 @@ def _handle(bot, call) -> None:
             return
         kb = InlineKeyboardMarkup()
         kb.add(
-            InlineKeyboardButton('✅ Удалить', callback_data=f'{_PREFIX}:delete_{uid}'),
+            InlineKeyboardButton('🗑 В корзину', callback_data=f'{_PREFIX}:delete_{uid}'),
             InlineKeyboardButton('❌ Отмена', callback_data=f'{_PREFIX}:dir_{path_to_id(os.path.dirname(path))}'),
         )
         try:
             bot.edit_message_text(
-                f'Удалить файл?\n{path}', call.message.chat.id, call.message.message_id,
+                f'В корзину на 7 дней? Восстановление — /trash\n{path}', call.message.chat.id, call.message.message_id,
                 reply_markup=kb,
             )
         except Exception as e:
@@ -138,13 +139,13 @@ def _handle(bot, call) -> None:
             return
         try:
             size = os.path.getsize(path)
-            os.remove(path)
+            trash.put(path)
             from core.audit import audit
             audit(call.from_user, 'DELETE_FILE', f'{path} ({size / 1024 ** 3:.2f} GB)')
-            bot.answer_callback_query(call.id, 'Файл удалён')
+            bot.answer_callback_query(call.id, 'Файл в корзине на 7 дней')
             parent = os.path.dirname(path)
             bot.edit_message_text(
-                f'🗑️ Удалён: {path}\n\n📂 {parent}',
+                f'🗑️ В корзине /trash: {path}\n\n📂 {parent}',
                 call.message.chat.id, call.message.message_id,
                 reply_markup=_build_keyboard(parent),
             )

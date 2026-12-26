@@ -571,7 +571,9 @@ def step_env(disk: dict, tr: dict) -> dict:
     print(f"\n  {BD}Погода{RS}")
     print("  Без API-ключа (Open-Meteo). Просто укажи свой город.\n")
     # Текущий город берём из config.json как подсказку
-    cfg_path = PROJECT_DIR / 'config.json'
+    cfg_path = PROJECT_DIR / 'config.local.json'
+    if not cfg_path.exists():
+        cfg_path = PROJECT_DIR / 'config.json'
     cur_city = 'Москва'
     try:
         cur_city = json.loads(cfg_path.read_text(encoding='utf-8')).get('WEATHER_CITY', cur_city)
@@ -636,6 +638,10 @@ def step_env(disk: dict, tr: dict) -> dict:
         f'RUTRACKER_PASSWORD={env_quote(cfg["RUTRACKER_PASSWORD"])}',
         '',
     ])
+    # Preserve optional settings on reinstallation.
+    for name in ('PLEX_TOKEN', 'TMDB_API_KEY', 'PANEL_HOST', 'PANEL_PORT', 'PANEL_CERT', 'PANEL_KEY'):
+        if cur.get(name):
+            content += f'{name}={env_quote(cur[name])}\n'
     env_path.write_text(content)
     env_path.chmod(0o600)   # только owner может читать
     # Установщик работает от root, а бот — от обычного пользователя. Без смены
@@ -652,8 +658,10 @@ def step_env(disk: dict, tr: dict) -> dict:
         raw['SHARED_FOLDER'] = disk['SHARED_FOLDER']
         raw['DOWNLOAD_DIR']  = disk['DOWNLOAD_DIR']
         raw['WEATHER_CITY']  = city
-        cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=4))
-        ok("config.json обновлён")
+        cfg_path = PROJECT_DIR / 'config.local.json'
+        cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=4), encoding='utf8')
+        cfg_path.chmod(0o600)
+        ok("config.local.json обновлён")
 
     return cfg
 
@@ -724,12 +732,10 @@ def step_plex_library(disk: dict):
     # Токен привязанного сервера нужен боту для авто-сканирования библиотеки
     token = _plex_token()
     if token:
-        cfg_path = PROJECT_DIR / 'config.json'
+        from core.envfile import set_values
         try:
-            raw = json.loads(cfg_path.read_text(encoding='utf-8'))
-            raw['PLEX_TOKEN'] = token
-            cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=4))
-            ok("PLEX_TOKEN записан в config.json — бот будет сам обновлять медиатеку")
+            set_values(PROJECT_DIR / '.env', {'PLEX_TOKEN': token})
+            ok("PLEX_TOKEN записан в .env — бот будет сам обновлять медиатеку")
         except Exception as e:
             warn(f"Не удалось записать PLEX_TOKEN: {e}")
 

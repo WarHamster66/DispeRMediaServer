@@ -32,10 +32,10 @@ def is_inside_share(path: str) -> bool:
 
 def is_allowed(path: str) -> bool:
     """Путь относится к одной из разрешённых медиапапок (ALLOWED_FOLDERS)."""
+    if '.disper-trash' in os.path.normpath(path).split(os.sep) or not is_inside_share(path):
+        return False
     if not config.USE_ALLOWED_FOLDERS:
         return True
-    if not is_inside_share(path):
-        return False
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(config.SHARED_FOLDER))
     return rel.split(os.path.sep)[0] in config.ALLOWED_FOLDERS
 
@@ -75,7 +75,7 @@ def listdir_allowed(path: str, dirs_only: bool = False) -> list[str]:
         full = os.path.join(path, name)
         if dirs_only and not os.path.isdir(full):
             continue
-        if config.USE_ALLOWED_FOLDERS and not is_allowed(full):
+        if os.path.islink(full) or not is_allowed(full):
             continue
         out.append(name)
     return out
@@ -85,7 +85,7 @@ def is_valid_name(name: str) -> bool:
     """Имя файла/папки без разделителей пути и спецзначений."""
     return (
         bool(name)
-        and name not in ('.', '..')
+        and name not in ('.', '..', '.disper-trash')
         and '/' not in name
         and '\\' not in name
         and '\0' not in name

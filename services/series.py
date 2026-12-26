@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -142,7 +143,9 @@ def display(s: dict) -> str:
     return f"{ru} ({s['show']})" if ru and ru.lower() != s['show'].lower() else s['show']
 
 
-def _quality_ok(item: dict) -> bool:
+def _quality_ok(item: dict, quality='') -> bool:
+    if quality:
+        return quality_of(item) == quality
     q = config.SERIES_QUALITY.strip().lower()
     return not q or q in f"{item['label']} {item['desc']}".lower()
 
@@ -252,7 +255,8 @@ def on_disk(show: dict) -> set[tuple[int, int]]:
     found = set()
     folder = show_folder(show)
     if folder:
-        for _, _, files in os.walk(os.path.join(root, folder)):
+        for _, dirs, files in os.walk(os.path.join(root, folder)):
+            dirs[:] = [d for d in dirs if d != '.disper-trash']
             found.update(parse_se(f) for f in files if f.lower().endswith(_VIDEO))
     names = {_norm(show['show']), _norm(show.get('link', '').strip('/').split('/')[-1])}
     try:
@@ -383,21 +387,24 @@ def download_episode(bot, chat_id: int, show_name: str, ep: dict,
             items = lostfilm.releases(ep['lf_id'], ep['season'], ep['episode'])
         item = _choose(items, quality)
         data = lostfilm.download(item)
+        from services.health import check_target
+        check_target(os.path.join(config.SHARED_FOLDER, config.SERIES_FOLDER))
         if not os.path.isdir(location):
             os.makedirs(location, exist_ok=True)
             os.chmod(location, 0o2775)  # Transmission (группа media) должен писать сюда
         file_hash = hashlib.sha256(data).hexdigest()
+
+        def matches(name):
+            return parse_se(name) in numbers
+
         want = None
+        numbers = set()
         if item.get('whole') and ep['episode'] < PACK:
             numbers = {(ep['season'], n) for n in (ep['episode'], *more)}
 
-            def want(name):
-                return parse_se(name) in numbers
+            want = matches
         # раздача уже в Transmission: что из неё докачать (сезон целиком — всё остальное)
-        want_more = want
-        if manual and ep['episode'] >= PACK:
-            def want_more(name):
-                return True
+        want_more = (lambda name: True) if manual and ep['episode'] >= PACK else want
         with _download_lock:
             watched = tr.is_active(file_hash)
             if watched and not want_more:
@@ -456,9 +463,46 @@ def download_episode(bot, chat_id: int, show_name: str, ep: dict,
         else:
             text = f"🆕 {show_name} — {label}{name}\nВышла на LostFilm, качаю в «{where}»"
         msg = _send(bot, chat_id, text)
-        tr.start_monitoring(bot, chat_id, msg.message_id if msg else None, torrent.id, file_hash)
+        tr.watch(bot, chat_id, msg.message_id if msg else None, tr._hash_of(torrent), file_hash, torrent.name)
     logger.info(f'Series download: {show_name} {label} ({q})')
     return True
+
+
+_reports = {}
+
+
+def configure(key, field, value):
+    if field == 'quality' and value not in ('', *QUALITIES):
+        raise ValueError('Неизвестное качество')
+    if field == 'paused' and not isinstance(value, bool):
+        raise ValueError('Укажи статус подписки')
+    if field not in ('quality', 'paused'):
+        raise ValueError('Неизвестная настройка')
+    if not any(s['key'] == key for s in list_subs()):
+        raise ValueError('Подписка не найдена')
+    _update(key, **{field: value})
+
+
+def inspect_show(sub, info=None):
+    """Match only released episodes. Do not start a download or move the subscription cursor."""
+    key = sub['key']
+    cached = _reports.get(key)
+    if info is None and cached and time.time() - cached['ts'] < 600:
+        return cached
+    if info is None:
+        info = lostfilm.series_info(sub['link'])
+    have = on_disk(sub)
+    released = {(e['season'], e['episode']) for e in info['episodes'] if e['season'] != SPECIALS}
+    missing = [code(s, n) for s, n in sorted(released - have)]
+    report = dict(missing=missing, total=len(released), upcoming=info.get('upcoming', []), ts=time.time())
+    _reports[key] = report
+    return report
+
+
+def subscription_rows():
+    return [dict(key=s['key'], title=display(s), quality=s.get('quality', ''),
+                 paused=s.get('paused', False), last=code(s['season'], s['episode']) if s['season'] else '—',
+                 report=_reports.get(s['key'])) for s in list_subs()]
 
 
 def check_new(bot) -> int:
@@ -474,11 +518,15 @@ def check_new(bot) -> int:
         need_login = False
         opened = 0      # страницы сериалов, которые удалось открыть
         site_errors = 0  # сайт не отвечает совсем (сеть / блокировка домена)
+        from services.health import observe
         for sub in subs:
+            if sub.get('paused'):
+                continue
             try:
                 sub = _ensure_link(sub)
                 info = lostfilm.series_info(sub['link'])
                 opened += 1
+                inspect_show(sub, info)
             except lostfilm.LostFilmError as e:
                 logger.warning(f"Series check: {sub['show']}: {e}")
                 if str(e).startswith(('LostFilm не отвечает', 'LostFilm недоступен')):
@@ -504,13 +552,15 @@ def check_new(bot) -> int:
                     logger.warning(f"Series check: {sub['show']} {code(ep['season'], ep['episode'])}: {e}")
                     break  # повторим в следующую проверку
 
-                if not any(_quality_ok(i) for i in items):
+                if not any(_quality_ok(i, sub.get('quality')) for i in items):
                     _waited[ep_id] = _waited.get(ep_id, 0) + 1
                     if _waited[ep_id] < _QUALITY_WAIT_CHECKS:
                         break  # подождём, пока выложат нужное качество
 
                 if download_episode(bot, sub['chat_id'], display(sub), ep, items=items, folder=show_folder(sub),
-                                    quiet_errors=ep_id in _fail_notified):
+                                    quality=sub.get('quality', ''), quiet_errors=ep_id in _fail_notified):
+                    if ep['season'] > sub['season'] and sub['season']:
+                        _send(bot, sub['chat_id'], f"🎬 Новый сезон {ep['season']} · {display(sub)}")
                     _set_last(sub['key'], ep['season'], ep['episode'])
                     _waited.pop(ep_id, None)
                     _fail_notified.discard(ep_id)
@@ -521,6 +571,8 @@ def check_new(bot) -> int:
             if need_login:
                 break
 
+        if opened or site_errors:
+            observe('LostFilm', bool(opened), f'Проверено сериалов: {opened}' if opened else 'Сайт недоступен')
         if site_errors and not opened:
             # не открылась ни одна страница: сайт не отвечает вообще.
             # Несколько проверок подряд — просим перелогиниться, один раз до восстановления.

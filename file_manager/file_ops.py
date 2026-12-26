@@ -64,7 +64,7 @@ def _browse_keyboard(path: str, callback_prefix: str, extra_btn: InlineKeyboardB
 
     if os.path.abspath(path) != os.path.abspath(config.SHARED_FOLDER):
         parent = os.path.dirname(path)
-        kb.add(InlineKeyboardButton('⬅️ Назад', callback_data=f'{callback_prefix}_{path_to_id(parent)}'))
+        kb.add(InlineKeyboardButton('⬅️ Назад', callback_data=f'{_PREFIX}:pg_{mode}_{path_to_id(parent)}_0'))
 
     if extra_btn:
         kb.add(extra_btn)
@@ -72,6 +72,10 @@ def _browse_keyboard(path: str, callback_prefix: str, extra_btn: InlineKeyboardB
     items, page, pages = page_of(listdir_allowed(path), page)
     for item in items:
         item_path = os.path.join(path, item)
+        if mode == 'd' and (not os.path.isdir(item_path) or not _movable_folder(item_path)):
+            if os.path.isdir(item_path):
+                kb.add(InlineKeyboardButton(f'📁 {item}', callback_data=f'{_PREFIX}:browse_d_{path_to_id(item_path)}'))
+            continue
         icon = '📁' if os.path.isdir(item_path) else '📄'
         kb.add(InlineKeyboardButton(f'{icon} {item}', callback_data=f'{callback_prefix}_{path_to_id(item_path)}'))
 
@@ -107,7 +111,7 @@ def _is_allowed(path: str) -> bool:
 
 def _safe_path(new_path: str) -> bool:
     """Prevent path traversal outside SHARED_FOLDER."""
-    return is_inside_share(new_path)
+    return is_inside_share(new_path) and is_allowed(new_path)
 
 
 # ── callback dispatcher ────────────────────────────────────────────────────────
@@ -133,6 +137,15 @@ def _handle(bot, call) -> None:
         path = id_to_path(uid)
         if not path:
             bot.answer_callback_query(call.id, 'Путь не найден'); return
+        if not is_allowed(path):
+            kb = InlineKeyboardMarkup()
+            for item in listdir_allowed(path, dirs_only=True):
+                key = path_to_id(os.path.join(path, item))
+                kb.add(InlineKeyboardButton('📁 ' + item, callback_data=f'{_PREFIX}:create_{key}'))
+            bot.edit_message_text('Где создать папку?', call.message.chat.id, call.message.message_id,
+                                  reply_markup=kb)
+            bot.answer_callback_query(call.id)
+            return
         _state[uid_val] = {'action': 'create', 'path': path, 'msg_id': call.message.message_id}
         bot.send_message(call.message.chat.id, f'Введите имя новой папки в {path}:')
         steps.wait_reply(bot, call.message, lambda m: _step_create_folder(bot, m))
@@ -185,10 +198,17 @@ def _handle(bot, call) -> None:
         return
 
     # ── pick folder for rename ──
+    if raw.startswith('browse_d_'):
+        path = id_to_path(raw[9:])
+        if path and is_allowed(path):
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                                          reply_markup=_keyboard_for('d', path))
+        bot.answer_callback_query(call.id)
+        return
     if raw.startswith('pick_folder_'):
         uid = raw[12:]
         path = id_to_path(uid)
-        if not path or not os.path.isdir(path):
+        if not path or not os.path.isdir(path) or not _movable_folder(path):
             bot.answer_callback_query(call.id, 'Папка не найдена'); return
         state = _state.get(uid_val, {})
         state.update({'action': 'rename_folder', 'path': path})
@@ -272,13 +292,14 @@ def _handle(bot, call) -> None:
         if not src:
             bot.answer_callback_query(call.id, 'Источник не выбран'); return
         new_path = os.path.join(dest_dir, os.path.basename(src))
-        if not _safe_path(new_path):
+        if (not is_allowed(src) or os.path.islink(src) or not _safe_path(new_path)
+                or (os.path.isdir(src) and not _movable_folder(src))):
             bot.answer_callback_query(call.id, 'Недопустимый путь'); return
         src_real, dest_real = os.path.realpath(src), os.path.realpath(dest_dir)
         if os.path.isdir(src) and os.path.commonpath([src_real, dest_real]) == src_real:
             bot.answer_callback_query(call.id, 'Нельзя переместить папку в саму себя', show_alert=True)
             return
-        if os.path.exists(new_path):
+        if os.path.lexists(new_path):
             # shutil.move молча затёр бы файл с таким же именем
             bot.answer_callback_query(call.id, 'В этой папке уже есть файл с таким именем',
                                       show_alert=True)
@@ -376,6 +397,10 @@ def _step_rename(bot, message, *, is_file: bool) -> None:
         bot.reply_to(message, '⚠️ Сессия истекла, начните заново.')
         return
     old_path = state['path']
+    if (not is_allowed(old_path) or os.path.islink(old_path)
+            or (not is_file and not _movable_folder(old_path))):
+        bot.reply_to(message, 'Защищённая папка или недопустимый путь.')
+        return
     new_name = (message.text or '').strip()
     if not is_valid_name(new_name):
         bot.reply_to(message, '❌ Недопустимое имя (без «/», «..» и т.п.).')
@@ -387,7 +412,7 @@ def _step_rename(bot, message, *, is_file: bool) -> None:
     if not _safe_path(new_path):
         bot.reply_to(message, '❌ Недопустимое имя.')
         return
-    if os.path.exists(new_path):
+    if os.path.lexists(new_path):
         # shutil.move затёр бы существующий файл, а папку переложил бы внутрь тёзки
         bot.reply_to(message, '❌ Такое имя уже занято — выбери другое.')
         return

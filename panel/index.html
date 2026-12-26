@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DispeR · Медиасервер</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <section id="login">
+      <form id="auth">
+        <div class="brand"><i></i> DispeR <small>MEDIA</small></div>
+        <h1>Медиасервер</h1>
+        <p>Отправьте <b>/panel</b> боту в личном чате и введите одноразовый код. Он действует 3 минуты.</p>
+        <label for="code">Код из Telegram</label>
+        <input id="code" type="password" required autocomplete="one-time-code" autofocus />
+        <button class="primary">Открыть панель →</button>
+        <div id="error" role="alert"></div>
+      </form>
+    </section>
+    <div id="shell" hidden>
+      <aside>
+        <div class="brand"><i></i> DispeR <small>MEDIA</small></div>
+        <nav></nav>
+        <button id="logout">Выйти</button>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <div class="caption">ДОМАШНИЙ СЕРВЕР</div>
+            <h1></h1>
+          </div>
+          <button id="refresh">↻ Обновить</button>
+        </header>
+        <section id="view" aria-live="polite"></section>
+      </main>
+    </div>
+    <dialog id="modal">
+      <button id="close" aria-label="Закрыть">×</button>
+      <div id="detail"></div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

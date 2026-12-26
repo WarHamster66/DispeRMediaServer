@@ -34,6 +34,7 @@ _URL_AUTH_RE = re.compile(r'://[^/@\s]+@')
 
 
 def redact(text: str) -> str:
+    text = re.sub(r'(?i)(X-Plex-Token[=:]\s*)[^&\s]+', r'\1***', text)
     text = _TOKEN_RE.sub('***', text)
     return _URL_AUTH_RE.sub('://***@', text)
 
@@ -75,7 +76,8 @@ class TransientNetworkFilter(logging.Filter):
         if record.exc_info and record.exc_info[1] is not None:
             text += ' ' + repr(record.exc_info[1])
 
-        if not any(sig in text for sig in _TRANSIENT):
+        cause = next((sig for sig in _TRANSIENT if sig in text), None)
+        if not cause:
             return True  # не сетевая ошибка — пропускаем как есть
 
         now = time.time()
@@ -83,7 +85,7 @@ class TransientNetworkFilter(logging.Filter):
             return False  # недавно уже сообщали — глушим полностью
 
         self._last = now
-        record.msg = '⚠️ Временный сбой связи с Telegram (сеть/прокси) — переподключаюсь…'
+        record.msg = f'⚠️ Временный сбой связи с Telegram ({cause}) — переподключаюсь…'
         record.args = ()
         record.exc_info = None
         record.exc_text = None

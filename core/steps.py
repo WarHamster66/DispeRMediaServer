@@ -10,7 +10,7 @@ import time
 STEP_TTL = 300  # 5 минут
 
 
-def wait_reply(bot, message, handler, ttl: int = STEP_TTL) -> None:
+def wait_reply(bot, message, handler, ttl: int = STEP_TTL, *, on_expire=None) -> None:
     """Как bot.register_next_step_handler, но с таймаутом.
 
     Прежние ожидания в этом чате сбрасываются: иначе следующее сообщение
@@ -20,6 +20,9 @@ def wait_reply(bot, message, handler, ttl: int = STEP_TTL) -> None:
 
     def step(reply):
         if time.time() - asked > ttl:
+            if on_expire:
+                on_expire(reply)
+                return
             bot.process_new_messages([reply])  # вопрос устарел — обычное сообщение
             return
         handler(reply)

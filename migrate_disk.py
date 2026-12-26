@@ -24,7 +24,9 @@ R = '\033[91m'; G = '\033[92m'; Y = '\033[93m'; B = '\033[94m'
 M = '\033[95m'; C = '\033[96m'; RS = '\033[0m'; BD = '\033[1m'
 
 PROJECT_DIR = Path(__file__).parent.resolve()
-CFG_PATH = PROJECT_DIR / 'config.json'
+CFG_PATH = PROJECT_DIR / 'config.local.json'
+if not CFG_PATH.exists():
+    CFG_PATH = PROJECT_DIR / 'config.json'
 FSTAB = Path('/etc/fstab')
 TR_SETTINGS = Path('/etc/transmission-daemon/settings.json')
 SERVICES = ['media-server', 'transmission-daemon', 'plexmediaserver']

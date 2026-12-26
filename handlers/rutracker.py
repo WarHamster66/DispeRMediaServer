@@ -13,7 +13,7 @@ from core import config, steps
 from core.audit import audit
 from core.auth import is_admin, is_authorized
 from handlers import credentials, torrent
-from services import rutracker
+from services import rutracker, metadata, plex
 
 logger = logging.getLogger(__name__)
 
@@ -55,29 +55,85 @@ def add_results(query: str, results: list[dict], back: str = '', note: str = '')
     return token
 
 
+FILTERS = {'res': ['Все', '4K', '1080p', '720p', 'SD'],
+           'audio': ['Все переводы', 'Дубляж', 'Озвучка']}
+
+
+def filtered(found):
+    rows = []
+    for idx, row in enumerate(found['results']):
+        desc = rutracker.describe(row['title'])
+        res, audio = found.get('res', 0), found.get('audio', 0)
+        if res and desc['res'] != FILTERS['res'][res]:
+            continue
+        if audio == 1 and desc['audio'] != 'дубляж':
+            continue
+        if audio == 2 and desc['audio'] in ('дубляж', ''):
+            continue
+        rows.append((idx, row))
+    return sorted(rows, key=lambda x: x[1]['size'] if found.get('size') else -x[1]['seeders'])
+
+
+def _card(bot, chat, token, idx):
+    try:
+        row = _searches[token]['results'][idx]
+        desc = rutracker.describe(row['title'])
+        item = metadata.card(desc['name'], desc['year'])
+        text = row['title'][:600]
+        image = None
+        if item:
+            text = (f"🎬 {item['title']} ({item['year'] or '—'}) · ★ {item['rating'] or '—'}\n"
+                    f"{'Есть в Plex' if item['source'] == 'Plex' else 'Данные TMDB'}\n\n"
+                    f"{item.get('summary') or ''}")[:950]
+            try:
+                image = metadata.cover(item)
+            except Exception:
+                pass
+        else:
+            text += '\n\nНет дополнительных данных в Plex или TMDB.'
+        if image:
+            try:
+                bot.send_photo(chat, io.BytesIO(image), caption=text)
+                return
+            except Exception:
+                pass
+        bot.send_message(chat, text)
+    except Exception:
+        bot.send_message(chat, 'Не удалось получить карточку фильма.')
+
+
 def show_page(bot, chat_id: int, message_id: int, token: str, page: int) -> None:
     with _lock:
         found = _searches.get(token)
     if not found:
         _edit(bot, chat_id, message_id, '⌛ Результаты устарели — повтори поиск.')
         return
-    results = found['results']
+    rows = filtered(found)
+    results = [r for _, r in rows]
     pages = (len(results) + _PER_PAGE - 1) // _PER_PAGE
     page = max(0, min(page, pages - 1))
     first = page * _PER_PAGE
     chunk = results[first:first + _PER_PAGE]
 
     lines = [f'🔎 <b>{html.escape(found["query"])}</b> — RuTracker, {_plural(len(results), "раздача", "раздачи", "раздач")}',
-             '<i>Сверху — где больше раздающих: там скачается быстрее.</i>', '']
+             '<i>Сортировка: ' + ('по размеру ↑' if found.get('size') else 'по сидам ↓') + '</i>', '']
     for i, r in enumerate(chunk, start=first + 1):
         lines += [_format(i, r), '']
-    lines.append('Нажми номер — скачаю торрент и спрошу, в какую папку.')
+    lines.append('Выбери номер для загрузки или карточки фильма.' if results else 'Совпадений нет. Измени фильтры.')
     if found.get('note'):
         lines.append(html.escape(found['note']))
 
     kb = InlineKeyboardMarkup(row_width=4)
-    kb.add(*[InlineKeyboardButton(f'⬇️ {i}', callback_data=f'rt:d_{token}_{i - 1}')
-             for i in range(first + 1, first + len(chunk) + 1)])
+    for action, icon in [('d', '⬇️'), ('info', '🎬')]:
+        if chunk:
+            kb.add(*[InlineKeyboardButton(f'{icon} {i+1}', callback_data=f'rt:{action}_{token}_{rows[i][0]}')
+                     for i in range(first, first+len(chunk))])
+    for field, labels in FILTERS.items():
+        kb.row(*[InlineKeyboardButton(('✓ ' if found.get(field, 0) == i else '') + label,
+                                      callback_data=f'rt:filter_{token}_{field}_{i}')
+                 for i, label in enumerate(labels)])
+    kb.row(InlineKeyboardButton('⇅ По сидам' if found.get('size') else '⇅ По размеру',
+                                callback_data=f'rt:filter_{token}_size_{int(not found.get("size"))}'))
     if pages > 1:
         nav = []
         if page > 0:
@@ -130,13 +186,26 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
     return f'{n} {word}'
 
 
-def _download(bot, chat_id: int, message_id: int, user, token: str, idx: int) -> None:
+def _download(bot, chat_id: int, message_id: int, user, token: str, idx: int, confirmed=False) -> None:
     with _lock:
         found = _searches.get(token)
     if not found or idx >= len(found['results']):
         bot.send_message(chat_id, '⌛ Результаты устарели — повтори поиск.')
         return
     r = found['results'][idx]
+    if not confirmed:
+        d = rutracker.describe(r['title'])
+        try:
+            hit = plex.match(d['name'], d['year'])
+            warning = f"В Plex уже есть «{hit['title']}» ({hit['year'] or '—'})." if hit else ''
+        except Exception:
+            warning = 'Не удалось проверить наличие в Plex.'
+        if warning:
+            kb = InlineKeyboardMarkup()
+            kb.row(InlineKeyboardButton('Всё равно скачать', callback_data=f'rt:force_{token}_{idx}'),
+                   InlineKeyboardButton('Отмена', callback_data='rt:x'))
+            bot.send_message(chat_id, warning + ' Продолжить?', reply_markup=kb)
+            return
     try:
         data = rutracker.download(r['id'])
     except rutracker.NeedLogin as e:
@@ -300,10 +369,21 @@ def _callback(bot, call) -> None:
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
 
-    if data.startswith('d_'):
+    if data.startswith('filter_'):
+        _, token, field, idx = data.split('_')
+        bot.answer_callback_query(call.id)
+        with _lock:
+            if token in _searches and field in (*FILTERS, 'size'):
+                _searches[token][field] = int(idx)
+        show_page(bot, chat_id, msg_id, token, 0)
+    elif data.startswith('info_'):
+        _, token, idx = data.split('_')
+        bot.answer_callback_query(call.id, 'Открываю карточку…')
+        _thread(_card, bot, chat_id, token, int(idx))
+    elif data.startswith(('d_', 'force_')):
         _, token, idx = data.split('_', 2)
         bot.answer_callback_query(call.id, 'Скачиваю торрент…')
-        _thread(_download, bot, chat_id, msg_id, call.from_user, token, int(idx), name='RuTrackerDownload')
+        _thread(_download, bot, chat_id, msg_id, call.from_user, token, int(idx), data.startswith('force_'), name='RuTrackerDownload')
     elif data.startswith('p_'):
         _, token, page = data.split('_', 2)
         bot.answer_callback_query(call.id)

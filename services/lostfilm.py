@@ -88,6 +88,8 @@ def _save_auth(data: dict) -> None:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     os.chmod(tmp, 0o600)  # куки входа — почти как пароль
     tmp.replace(_SESSION_FILE)
+    from services.health import observe
+    observe('Вход LostFilm', True, 'Вход подтверждён')
 
 
 def _drop_auth(reason: str) -> None:
@@ -97,6 +99,8 @@ def _drop_auth(reason: str) -> None:
             _SESSION_FILE.unlink()
         except FileNotFoundError:
             pass
+    from services.health import observe
+    observe('Вход LostFilm', False, 'Нужен /lostfilm')
     logger.warning(f'LostFilm: {reason}')
 
 
@@ -246,11 +250,23 @@ def series_info(link: str) -> dict:
         raise LostFilmError('Не смог разобрать страницу сериала (сайт изменился?)')
     info = {'title': _text(_find(r'<h2 class="title-en"[^>]*>(.*?)</h2>', page)),
             'title_ru': _text(_find(r'<h1 class="title-ru"[^>]*>(.*?)</h1>', page)),
-            'episodes': [], 'packs': set()}
+            'episodes': [], 'packs': set(), 'upcoming': []}
     seen = set()
     for row in re.findall(r'<tr[^>]*>(.*?)</tr>', page, re.S):
         m = _PLAY_RE.search(row)
-        if not m or int(m[3]) == PACK:
+        if not m:
+            number = re.search(r'/season_(\d+)/episode_(\d+)', row)
+            date = re.search(r'Ru:\s*(\d{2}\.\d{2}\.\d{4})', _text(row))
+            if number and date:
+                try:
+                    day = datetime.strptime(date[1], '%d.%m.%Y').date()
+                except ValueError:
+                    continue
+                if day >= datetime.now().date():
+                    info['upcoming'].append(dict(date=day.isoformat(), season=int(number[1]),
+                                                 episode=int(number[2])))
+            continue
+        if int(m[3]) == PACK:
             continue
         se = (int(m[2]), int(m[3]))
         if se in seen:
@@ -326,6 +342,8 @@ def releases(lf_id: str, season: int, episode: int) -> list[dict]:
         raise LostFilmError('на странице раздач пусто (ещё не выложили?)')
     title = ' | '.join(filter(None, (_text(_find(r'inner-box--subtitle[^>]*>(.*?)</div>', page)),
                                      _text(_find(r'inner-box--text[^>]*>(.*?)</div>', page)))))
+    from services.health import observe
+    observe('Вход LostFilm', True, 'Вход подтверждён')
     logger.info(f'LostFilm: раздачи a={code}: {title or "?"} — {len(items)} шт.')
     # У старых сериалов раздач по одной серии нет: на любую серию сайт отдаёт сезон целиком
     whole = episode == PACK or ('сезон' in title.lower() and 'серия' not in title.lower())

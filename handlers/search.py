@@ -7,6 +7,7 @@ LostFilm и кнопка с раздачами RuTracker. Подключён о�
 """
 import html
 import logging
+import os
 import secrets
 import threading
 import time
@@ -82,7 +83,7 @@ def _not_ready_text() -> str:
 def _start(bot, message, query: str) -> None:
     query = ' '.join(query.split())[:100]
     use_lf = bool(lostfilm.logged_in_as())
-    use_rt = bool(rutracker.logged_in_as())
+    use_rt = rutracker.ready()
     if not use_lf and not use_rt:
         bot.reply_to(message, _not_ready_text())
         return
@@ -371,15 +372,20 @@ def _show_quality(bot, chat_id: int, msg_id: int, token: str, s: dict, i: int, s
             text += f" · {'' if exact else '≈ '}{rt_ui._size(size)}"
         kb.row(InlineKeyboardButton(text, callback_data=f'sr:g_{token}_{i}_{season}_{what}_{q}'))
     kb.row(back, _close_button())
-    lines = [title, what_text, '', f'Какое качество? Свободно на диске: {rt_ui._size(_free())}']
+    lines = [title, what_text, '', f'Какое качество? Свободно на диске: {rt_ui._size(_free(show))}']
     if len(jobs) > 1:
         lines.append(f'Раздач будет до {len(jobs)} — Transmission возьмёт их по очереди.')
     _edit(bot, chat_id, msg_id, '\n'.join(lines), kb)
 
 
-def _free() -> int:
+def _free(show=None) -> int:
     try:
-        return psutil.disk_usage(config.SHARED_FOLDER).free
+        location = os.path.join(config.SHARED_FOLDER, config.SERIES_FOLDER)
+        if show and os.path.isdir(folder := os.path.join(location, series.show_folder(show))):
+            location = folder
+        from services.health import check_target
+        check_target(location)
+        return psutil.disk_usage(location).free
     except OSError:
         return 0
 
@@ -450,8 +456,11 @@ def _go(bot, call, s: dict, token: str, i: int, season: int, what: str, quality:
             bot.answer_callback_query(call.id, 'Уже запустил')  # второе нажатие той же кнопки
             return
         size = offer['sizes'].get(quality, 0)
-        free = _free()
-        if size and free and size > free:
+        free = _free(show)
+        if not free:
+            bot.answer_callback_query(call.id, 'Диск недоступен или заполнен. Проверь /health', show_alert=True)
+            return
+        if size and size > free:
             bot.answer_callback_query(call.id, f'Не хватит места: нужно {rt_ui._size(size)}, '
                                                f'свободно {rt_ui._size(free)}', show_alert=True)
             return

@@ -6,7 +6,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 _BASE = Path(__file__).parent.parent
-_raw = json.loads((_BASE / 'config.json').read_text(encoding='utf-8'))
+CONFIG_FILE = _BASE / 'config.local.json'
+if not CONFIG_FILE.exists():
+    CONFIG_FILE = _BASE / 'config.json'
+_raw = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
 
 
 def _require(key: str) -> str:
@@ -67,7 +70,7 @@ NETWORK_INTERFACE: str = _raw.get('NETWORK_INTERFACE', '')
 
 # Plex (для авто-сканирования библиотеки после загрузки)
 PLEX_URL: str = _raw.get('PLEX_URL', 'http://localhost:32400')
-PLEX_TOKEN: str = _raw.get('PLEX_TOKEN', '')  # необязателен: с localhost Plex пускает без токена
+PLEX_TOKEN: str = os.getenv('PLEX_TOKEN') or _raw.get('PLEX_TOKEN', '')  # необязателен: с localhost Plex пускает без токена
 
 # Подписки на сериалы с LostFilm (логин и пароль — секрет, лежат в .env)
 LOSTFILM_EMAIL: str = os.environ.get('LOSTFILM_EMAIL', '')
@@ -91,3 +94,10 @@ BACKUP_DIR: str = str(Path(_backup).expanduser()) if _backup else str(Path.home(
 # Ensure runtime directories exist
 for _p in (LOG_FILE, HISTORY_FILE, NETWORK_FILE, REPORT_CONFIG_FILE):
     Path(_p).parent.mkdir(parents=True, exist_ok=True)
+
+TMDB_KEY = os.getenv('TMDB_API_KEY', '')
+PANEL_HOST = os.getenv('PANEL_HOST', '127.0.0.1')
+PANEL_PORT = os.getenv('PANEL_PORT', '8787')
+PANEL_CERT = os.getenv('PANEL_CERT', '')
+PANEL_KEY = os.getenv('PANEL_KEY', '')
+DATA = Path(HISTORY_FILE).parent

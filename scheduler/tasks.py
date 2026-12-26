@@ -21,9 +21,12 @@ _BACKUP_STAMP = Path(config.NETWORK_FILE).parent / '.last_backup'
 
 def start_background_tasks(bot) -> None:
     logger.info('Starting background tasks…')
+    from services import health
     _calc_next_report()
 
     for target, name in (
+        (health.run, 'Health'),
+        (_trash_loop, 'Trash'),
         (_report_loop, 'ReportScheduler'),
         (_network_loop, 'NetworkMonitor'),
         (_disk_alert_loop, 'DiskAlertMonitor'),
@@ -79,7 +82,6 @@ def _calc_next_report() -> None:
 
 
 def _report_loop(bot) -> None:
-    global _next_report
     while True:
         try:
             # Сравнение по абсолютному времени — зона now не важна
@@ -193,10 +195,21 @@ def _resume_torrents(bot) -> None:
         logger.error(f'Could not resume torrent monitoring: {e}', exc_info=True)
 
 
+def _trash_loop(bot):
+    from services import trash
+    while True:
+        try:
+            trash.cleanup()
+        except Exception:
+            logger.exception('Trash cleanup')
+        time.sleep(3600)
+
+
 def _backup_loop(bot) -> None:
     """Раз в неделю сохраняет config.json + data/ в папку бэкапов на сервере.
     Проверяет раз в 6 часов."""
     from services.backup import save_backup
+    from services.health import observe
     while True:
         try:
             last = 0.0
@@ -206,6 +219,8 @@ def _backup_loop(bot) -> None:
                 path = save_backup()
                 _BACKUP_STAMP.write_text(str(time.time()))
                 logger.info(f'Weekly backup saved: {path}')
+            observe('Бэкап', True, 'Архив по расписанию')
         except Exception as e:
+            observe('Бэкап', False, 'Ошибка создания архива')
             logger.error(f'Backup error: {e}', exc_info=True)
         time.sleep(6 * 3600)
