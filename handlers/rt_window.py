@@ -58,7 +58,7 @@ def submit(bot, chat, query='', topic=''):
     kb.row(Button('📥 Забрать результат', callback_data='win:get_' + key))
     kb.row(Button('↪️ Открыть повторно', callback_data='win:open_' + _job(query, topic)))
     text = ('🖥 RuTracker · ручной режим\n'
-            'На компьютере запусти Open-RuTracker.ps1, открой адрес из окна PowerShell и введи код оттуда. '
+            'На компьютере запусти Open-RuTracker.cmd, открой адрес из окна терминала и введи код оттуда. '
             'Если окно уже открыто, запрос появится в новой вкладке.\n\n'
             'Пройди проверку или войди на самом сайте. Если запрос потерялся, нажми «Открыть повторно».\n'
             'Скачай .torrent или сохрани таблицу раздач через Ctrl+S («только HTML») в папку incoming. '
