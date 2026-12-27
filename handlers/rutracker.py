@@ -12,8 +12,8 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 from core import config, steps
 from core.audit import audit
 from core.auth import is_admin, is_authorized
-from handlers import credentials, torrent
-from services import rutracker, metadata, plex
+from handlers import credentials, rt_window, torrent
+from services import freedomist, rutracker, metadata, plex
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ _CAPTCHA_TRIES = 3
 
 def register(bot) -> None:
     bot.message_handler(commands=['rutracker'])(lambda m: _cmd_rutracker(bot, m))
+    bot.message_handler(commands=['index'])(lambda m: _index(bot, m))
     bot.callback_query_handler(func=lambda c: c.data.startswith('rt:'))(lambda c: _callback(bot, c))
 
 
@@ -41,6 +42,42 @@ def need_login_text() -> str:
     return '🔑 Нужно войти на RuTracker: /rutracker'
 
 
+def _index_button(kb, query):
+    kb.add(InlineKeyboardButton('🔍 Искать в @torrents_2_bot', url=freedomist.chat_link(query)))
+    return kb
+
+
+def _index(bot, message):
+    if not is_authorized(message.from_user.id):
+        return
+    if message.chat.type != 'private':
+        bot.reply_to(message, 'Открой личный чат и напиши /index с названием.')
+        return
+    query = ' '.join((message.text or '').split()[1:])
+    if not query or not config.FREEDOMIST_KEY:
+        hint = 'Напиши /index и название. Например, /index Ubuntu.\n' if not query else ''
+        if not config.FREEDOMIST_KEY:
+            hint += ('Прямой доступ к API не настроен. Открой @torrents_2_bot и отправь запрос. '
+                     'Нажми /m_… под нужной раздачей и перешли сюда её карточку с magnet-ссылкой.')
+        bot.reply_to(message, hint, reply_markup=_index_button(InlineKeyboardMarkup(), query))
+        return
+    status = bot.reply_to(message, '🔍 Ищу в индексе Freedomist…')
+    _thread(_index_results, bot, message.chat.id, status.message_id, query, name='IndexSearch')
+
+
+def _index_results(bot, chat, mid, query):
+    try:
+        rows, total = freedomist.search(query)
+    except freedomist.IndexErrorResponse as exc:
+        _edit(bot, chat, mid, str(exc), _index_button(InlineKeyboardMarkup(), query))
+        return
+    if not rows:
+        _edit(bot, chat, mid, 'Freedomist не нашёл совпадений.')
+        return
+    token = add_results(query, rows, note=f'Всего в индексе по запросу — {total}. Дата означает обновление индекса.')
+    show_page(bot, chat, mid, token, 0)
+
+
 def browser_keyboard(query='', *, topic='', kb=None):
     """Пользователь открывает свой браузер. Данные аккаунта бота в ссылку не входят."""
     url = rutracker.browser_url(query, topic=topic)
@@ -50,10 +87,13 @@ def browser_keyboard(query='', *, topic='', kb=None):
     if kb is None:
         kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton(f'🌐 {title} в браузере', url=url))
+    if query:
+        _index_button(kb, query)
+    rt_window.button(kb, query, topic)
     return kb
 
 
-BROWSER_HINT = 'Открой сайт в своём браузере и пришли сюда файл .torrent или magnet-ссылку.'
+BROWSER_HINT = 'Пришли .torrent, magnet-ссылку или перешли карточку с magnet из @torrents_2_bot.'
 
 
 # ── результаты поиска (сам поиск — handlers/search.py) ────────────────────────
@@ -130,11 +170,15 @@ def show_page(bot, chat_id: int, message_id: int, token: str, page: int) -> None
     first = page * _PER_PAGE
     chunk = results[first:first + _PER_PAGE]
 
-    lines = [f'🔎 <b>{html.escape(found["query"])}</b> — RuTracker, {_plural(len(results), "раздача", "раздачи", "раздач")}',
+    source = 'Freedomist' if found['results'] and 'magnet_key' in found['results'][0] else 'RuTracker'
+    lines = [f'🔎 <b>{html.escape(found["query"])}</b> — {source}, {_plural(len(results), "раздача", "раздачи", "раздач")}',
              '<i>Сортировка: ' + ('по размеру ↑' if found.get('size') else 'по сидам ↓') + '</i>', '']
     for i, r in enumerate(chunk, start=first + 1):
         lines += [_format(i, r), '']
-    lines.append('Выбери номер для загрузки или карточки фильма.' if results else 'Совпадений нет. Измени фильтры.')
+    if not results:
+        lines.append('Совпадений нет. Измени фильтры.')
+    elif not results[0].get('manual'):
+        lines.append('Выбери номер для загрузки или карточки фильма.')
     if found.get('note'):
         lines.append(html.escape(found['note']))
 
@@ -221,6 +265,23 @@ def _download(bot, chat_id: int, message_id: int, user, token: str, idx: int, co
                    InlineKeyboardButton('Отмена', callback_data='rt:x'))
             bot.send_message(chat_id, warning + ' Продолжить?', reply_markup=kb)
             return
+    if r.get('manual'):
+        rt_window.submit(bot, chat_id, found['query'], r['id'])
+        return
+    if 'magnet_key' in r:
+        with _lock:
+            already_requested = r.get('requested')
+            r['requested'] = True
+        if already_requested:
+            bot.send_message(chat_id, 'Эта ссылка уже запрошена. Для новой ссылки повтори /index.')
+            return
+        try:
+            link = freedomist.magnet(r['magnet_key'])
+        except freedomist.IndexErrorResponse as exc:
+            bot.send_message(chat_id, f'⚠️ {exc} Повтори поиск через /index.')
+            return
+        torrent.offer_magnet(bot, chat_id, user, link, reply_to=message_id)
+        return
     try:
         data = rutracker.download(r['id'])
     except rutracker.SiteCheckFailed as e:

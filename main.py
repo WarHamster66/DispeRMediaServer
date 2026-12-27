@@ -54,6 +54,8 @@ try:
         telebot.types.BotCommand('/pause', 'Пауза торрента'),
         telebot.types.BotCommand('/resume', 'Возобновить торрент'),
         telebot.types.BotCommand('/health', 'Состояние сервисов'),
+        telebot.types.BotCommand('/index', 'Поиск через Freedomist'),
+        telebot.types.BotCommand('/rtbrowser', 'Ручной поиск на сервере через SSH'),
         telebot.types.BotCommand('/trash', 'Восстановить из корзины'),
         telebot.types.BotCommand('/panel', 'Панель администратора'),
         telebot.types.BotCommand('/calendar', 'График выхода серий'),
@@ -69,7 +71,7 @@ except Exception as e:
     logger.warning(f'Could not set command menu (нет сети?), продолжаю: {e}')
 
 # ── register handlers ─────────────────────────────────────────────────────────
-from handlers import credentials, dashboard, files, history, reports, rutracker, search, series, system, torrent
+from handlers import credentials, dashboard, files, history, reports, rt_window, rutracker, search, series, system, torrent
 
 credentials.register(bot)
 torrent.register(bot)
@@ -80,6 +82,7 @@ system.register(bot)
 history.register(bot)
 series.register(bot)
 rutracker.register(bot)
+rt_window.register(bot)
 # Поиск — последним: он ловит любой обычный текст в личке, поэтому все
 # остальные обработчики (magnet-ссылки, команды) должны сработать раньше.
 search.register(bot)

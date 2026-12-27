@@ -96,6 +96,7 @@ for _p in (LOG_FILE, HISTORY_FILE, NETWORK_FILE, REPORT_CONFIG_FILE):
     Path(_p).parent.mkdir(parents=True, exist_ok=True)
 
 TMDB_KEY = os.getenv('TMDB_API_KEY', '')
+FREEDOMIST_KEY = os.getenv('FREEDOMIST_API_KEY', '').strip()
 PANEL_HOST = os.getenv('PANEL_HOST', '127.0.0.1')
 PANEL_PORT = os.getenv('PANEL_PORT', '8787')
 PANEL_CERT = os.getenv('PANEL_CERT', '')

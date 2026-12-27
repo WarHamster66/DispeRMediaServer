@@ -165,7 +165,8 @@ class Recovery(unittest.TestCase):
             self.assertIn('&lt;403&gt;', call.args[0])
             self.assertIn('.torrent', call.args[0])
             links = [b.url for row in call.kwargs['reply_markup'].keyboard for b in row if b.url]
-            self.assertEqual(len(links), 1)
+            self.assertEqual(len(links), 2)
+            self.assertEqual(unquote(links[1]), 'https://t.me/torrents_2_bot?text=Зверополис & 2')
             self.assertEqual(urlsplit(links[0]).hostname, 'example.org')
             self.assertIn('nm=Зверополис 2&', unquote(links[0], encoding='cp1251'))
             self.assertNotIn('original', links[0])
