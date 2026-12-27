@@ -19,7 +19,7 @@ PROFILE = Path.home() / 'snap/chromium/common/disper-rutracker'
 DOWNLOADS = PROFILE / 'incoming'
 VIEW = ROOT / 'view.sock'
 REQUEST = ROOT / 'request.json'
-TTL = 30 * 60
+IDLE_SECONDS = 30 * 60
 
 
 def owner(uid):
@@ -112,7 +112,8 @@ def _viewer(stack, env, tmp):
     xvnc = _start(stack, ['Xtigervnc', f':{display}', '-geometry', '1360x860', '-depth', '24',
                           '-auth', str(auth), '-nolisten', 'tcp', '-localhost', '-rfbport', '-1',
                           '-rfbunixpath', str(rfb), '-SecurityTypes', 'VncAuth', '-rfbauth', str(passwd),
-                          '-SendCutText=0', '-AcceptCutText=0', '-NeverShared=1', '-DisconnectClients=0'],
+                          '-SendCutText=0', '-AcceptCutText=0', '-NeverShared=1', '-DisconnectClients=0',
+                          '-MaxIdleTime', str(IDLE_SECONDS), '-MaxDisconnectionTime', str(IDLE_SECONDS)],
                   env, rfb)
     VIEW.unlink(missing_ok=True)
     stack.callback(VIEW.unlink, missing_ok=True)
@@ -160,10 +161,11 @@ def main():
         seen = REQUEST.stat().st_mtime_ns if REQUEST.exists() else 0
         url = _next_url() or rutracker.browser_url()
         browser = _start(stack, [*cmd, url or 'about:blank'], env)
-        end = time.monotonic() + TTL
         print('http://127.0.0.1:8789/vnc.html?resize=scale&autoconnect=1', flush=True)
-        print('VNC password (30 min):', password, flush=True)
-        while os.getppid() == parent and time.monotonic() < end:
+        print('VNC password:', password, flush=True)
+        print('The window closes after 30 minutes without mouse or keyboard activity.', flush=True)
+        # Xtigervnc sees real input. A timer from startup would close an active window.
+        while os.getppid() == parent:
             if any(p.poll() is not None for p in (browser, xvnc, web)):
                 break
             if REQUEST.exists() and REQUEST.stat().st_mtime_ns != seen:

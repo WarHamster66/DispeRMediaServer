@@ -1,5 +1,6 @@
 """Без Telegram, реальных файлов, сетевых запросов и Transmission."""
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
@@ -126,6 +127,30 @@ class Index(unittest.TestCase):
             self.assertTrue(window._next_url().startswith('https://example.org/forum/tracker.php?nm=test'))
             with patch.object(window.time, 'time', return_value=window.time.time()+310):
                 self.assertIsNone(window._next_url())
+
+    def test_browser_idle_limit_is_not_a_connection_limit(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with ExitStack() as stack, patch.object(window, 'VIEW', root/'view.sock'), \
+                patch.object(window, '_start') as start, patch.object(window.sp, 'run'), \
+                patch.object(window.sp, 'check_output', return_value=b'test'):
+            window._viewer(stack, {}, root)
+            args = start.call_args_list[0].args[1]
+            for flag in ('-MaxIdleTime', '-MaxDisconnectionTime'):
+                self.assertEqual(args[args.index(flag) + 1], '1800')
+            self.assertNotIn('-MaxConnectionTime', args)
+
+    def test_active_search_buttons_outlive_thirty_minutes(self):
+        msg = message('/rtbrowser test')
+        token = ui._job('test', '')
+        cb = NS(id='1', data='win:open_' + token, message=msg, from_user=msg.from_user)
+        now = window.time.time()
+        with patch.object(ui, 'submit') as submit:
+            with patch.object(ui.time, 'time', return_value=now + 1860):
+                ui._callback(self.bot, cb)
+                submit.assert_called_once_with(self.bot, 1, 'test', '')
+            with patch.object(ui.time, 'time', return_value=now + 7201):
+                ui._callback(self.bot, cb)
+                self.assertEqual(submit.call_count, 1)
 
     def test_manual_files(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))

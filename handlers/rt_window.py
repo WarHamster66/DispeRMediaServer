@@ -10,6 +10,7 @@ from services import rt_window as window
 
 _jobs = {}
 _lock = threading.Lock()
+_BUTTON_TTL = 2 * 3600
 
 
 def _job(query, topic):
@@ -17,7 +18,7 @@ def _job(query, topic):
     key = secrets.token_hex(8)
     with _lock:
         for old in list(_jobs):
-            if now - _jobs[old][2] > window.TTL:
+            if now - _jobs[old][2] > _BUTTON_TTL:
                 _jobs.pop(old)
         _jobs[key] = (query, topic, now)
     return key
@@ -63,7 +64,8 @@ def submit(bot, chat, query='', topic=''):
             'Пройди проверку или войди на самом сайте. Если запрос потерялся, нажми «Открыть повторно».\n'
             'Скачай .torrent или сохрани таблицу раздач через Ctrl+S («только HTML») в папку incoming. '
             'Нажми «Забрать результат» для последнего файла.\n\n'
-            'Запрос ждёт запуска окна 5 минут. Сеанс длится до 30 минут.')
+            'Запрос ждёт запуска окна 5 минут. Окно закроется через 30 минут бездействия. '
+            'Кнопки действуют 2 часа.')
     bot.send_message(chat, text, reply_markup=kb)
 
 
@@ -74,7 +76,7 @@ def _callback(bot, call):
     op, _, token = call.data[4:].partition('_')
     with _lock:
         job = _jobs.get(token)
-    if not job or time.time() - job[2] > window.TTL or op not in ('open', 'get'):
+    if not job or time.time() - job[2] > _BUTTON_TTL or op not in ('open', 'get'):
         bot.answer_callback_query(call.id, 'Запрос устарел. Повтори /rtbrowser')
         return
     query, topic, since = job
