@@ -3,7 +3,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import secrets
 import tempfile
 import threading
@@ -16,7 +15,7 @@ from core import config
 from core.storage import save_json
 from core.audit import audit
 from core.auth import is_authorized
-from services import freedomist, transmission as tr
+from services import transmission as tr
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +25,6 @@ _pending: dict[int, dict] = {}
 _pending_lock = threading.RLock()
 _pending_file = config.DATA / 'pending.json'
 _confirmations = {}
-_cards = {}
 
 
 def _save_pending():
@@ -82,8 +80,6 @@ def register(bot) -> None:
                                       or (m.document.file_name or '').lower().endswith('.torrent')),
         content_types=['document'],
     )(lambda m: _handle_torrent_file(bot, m))
-    bot.message_handler(func=_is_card, content_types=['text', 'photo', 'document'])(
-        lambda m: _card(bot, m))
     bot.message_handler(
         func=lambda m: m.text and m.text.strip().startswith('magnet:'),
     )(lambda m: _handle_magnet(bot, m))
@@ -420,76 +416,6 @@ def _duplicate_text(torrent) -> str:
 
 # ── incoming magnet link ──────────────────────────────────────────────────────
 
-def _card_links(m):
-    text = m.text or m.caption or ''
-    for match in re.finditer(r"""magnet:\?[^\s<>"'\u200b-\u200f\u2066-\u2069]+""", text, re.I):
-        yield match.group(0)
-    for entity in (m.entities or []) + (m.caption_entities or []):
-        url = getattr(entity, 'url', None)
-        if url and url.lower().startswith('magnet:?'):
-            yield url
-
-
-def _is_card(m):
-    if m.chat.type != 'private':
-        return False
-    text = (m.text or m.caption or '').strip()
-    if text.startswith('/'):
-        return False
-    if ('\n' not in text and text.startswith('magnet:') and not getattr(m, 'forward_origin', None)
-            and not getattr(m, 'forward_from', None) and not m.caption):
-        return False  # прежний сценарий для отдельной ссылки
-    return bool(next(_card_links(m), None) or re.search(r'/m_[a-f0-9]{8,12}\b', text, re.I))
-
-
-def _card(bot, message):
-    uid = message.from_user.id
-    if not is_authorized(uid):
-        return
-    hashes = {freedomist.infohash(url) for url in _card_links(message)}
-    if len(hashes) != 1 or None in hashes:
-        bot.reply_to(message, 'Нужна одна раздача. В @torrents_2_bot нажми /m_… под ней и перешли '
-                              'открывшуюся карточку или скопируй саму magnet-ссылку.')
-        return
-    hs = hashes.pop()
-    token = secrets.token_hex(8)
-    now = time.monotonic()
-    with _pending_lock:
-        for key in list(_cards):
-            if _cards[key][2] <= now:
-                _cards.pop(key)
-        _cards[token] = (uid, hs, now + 300)
-    kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton('📁 Выбрать папку', callback_data='torrent:card_' + token),
-           InlineKeyboardButton('Отмена', callback_data='torrent:skip_' + token))
-    bot.reply_to(message, f'В карточке нашёл одну раздачу. Добавить на паузе в Transmission?\n'
-                          f'Infohash — {hs}\nПодтверждение действует 5 минут.', reply_markup=kb)
-
-
-def _confirm_card(bot, call, data):
-    action, token = data.split('_', 1)
-    with _pending_lock:
-        item = _cards.get(token)
-        valid = (item and item[0] == call.from_user.id == call.message.chat.id
-                 and item[2] > time.monotonic())
-        if valid:
-            _cards.pop(token)
-    if not valid:
-        bot.answer_callback_query(call.id, 'Уже обработано или истекло время')
-        return
-    bot.answer_callback_query(call.id)
-    chat = call.message.chat.id
-    try:
-        bot.edit_message_text('Отменено.' if action == 'skip' else 'Передаю в Transmission…',
-                              chat, call.message.message_id)
-    except Exception:
-        pass
-    if action == 'card':
-        # Из чужой карточки используем только проверенный хеш, без произвольных URL.
-        offer_magnet(bot, chat, call.from_user, 'magnet:?xt=urn:btih:' + item[1],
-                     reply_to=call.message.message_id)
-
-
 def _handle_magnet(bot, message) -> None:
     if not is_authorized(message.from_user.id):
         return
@@ -547,9 +473,6 @@ def _callback(bot, call) -> None:
 
     data = call.data[len('torrent:'):]
 
-    if data.startswith(('card_', 'skip_')):
-        _confirm_card(bot, call, data)
-        return
     if data.startswith(('yes_', 'page_', 'list_', 'ask_', 'pause_', 'resume_')):
         _manage(bot, call, data)
         return

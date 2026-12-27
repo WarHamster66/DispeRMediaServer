@@ -4,7 +4,6 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -151,15 +150,16 @@ class Recovery(unittest.TestCase):
             self.assertIn('Вход подтверждён сайтом', health.text())
         self.solve.assert_not_called()
 
-    def test_no_session_still_offers_browser(self):
+    def test_no_session_prompts_for_login_in_bot(self):
         rt._state.pop('name')
         bot = Mock()
         with patch.object(search.lostfilm, 'logged_in_as', return_value=None):
             search._start(bot, Mock(), 'Зверополис')
-        self.assertIn('tracker.php?nm=', bot.reply_to.call_args.kwargs['reply_markup'].keyboard[0][0].url)
+        self.assertIn('/rutracker', bot.reply_to.call_args.args[1])
+        self.assertIsNone(bot.reply_to.call_args.kwargs.get('reply_markup'))
         self.request.assert_not_called()
 
-    def test_blocked_download_offers_topic_without_repeating_request(self):
+    def test_blocked_download_reports_error_without_repeating_request(self):
         bot = Mock()
         found = {'t': {'results': [{'title': 'Test', 'id': '123'}]}}
         self.request.return_value = CHALLENGE
@@ -167,8 +167,8 @@ class Recovery(unittest.TestCase):
         with patch.object(ui, '_searches', found):
             ui._download(bot, 1, 2, None, 't', 0, confirmed=True)
         self.assertEqual(self.request.call_count, 1)
-        kb = bot.send_message.call_args.kwargs['reply_markup']
-        self.assertTrue(kb.keyboard[0][0].url.endswith('viewtopic.php?t=123'))
+        self.assertIn('Таймаут', bot.send_message.call_args.args[1])
+        self.assertIsNone(bot.send_message.call_args.kwargs.get('reply_markup'))
 
     def test_unexpected_before_login_no_password(self):
         for page in [response('Maintenance'), response('Access denied', 403)]:
@@ -186,7 +186,7 @@ class Recovery(unittest.TestCase):
             rt.finish_login()
         self.assertIsNone(rt.logged_in_as())
 
-    def test_browser_link_on_single_and_combined_search(self):
+    def test_search_error_keeps_only_in_bot_controls(self):
         bot = Mock()
         s = dict(query='Зверополис & 2', shows=[], rt='Ошибка <403>', use_rt=True,
                  note='', lock=threading.RLock())
@@ -195,16 +195,23 @@ class Recovery(unittest.TestCase):
             search._show_first(bot, 1, 2, 'test', s)
             call = bot.edit_message_text.call_args
             self.assertIn('&lt;403&gt;', call.args[0])
-            self.assertIn('.torrent', call.args[0])
-            links = [b.url for row in call.kwargs['reply_markup'].keyboard for b in row if b.url]
-            self.assertEqual(len(links), 2)
-            self.assertEqual(unquote(links[1]), 'https://t.me/torrents_2_bot?text=Зверополис & 2')
-            self.assertEqual(urlsplit(links[0]).hostname, 'example.org')
-            self.assertIn('nm=Зверополис 2&', unquote(links[0], encoding='cp1251'))
-            self.assertNotIn('original', links[0])
-        self.assertEqual(rt.browser_url(topic='1'), 'https://example.org/forum/viewtopic.php?t=1')
-        with patch.object(rt.config, 'RUTRACKER_URL', 'https://secret:pass@example.org/'):
-            self.assertFalse(rt.browser_url('film'))
+            kb = call.kwargs.get('reply_markup')
+            if shows:
+                self.assertTrue(kb.keyboard)
+                self.assertFalse(any(b.url for row in kb.keyboard for b in row))
+            else:
+                self.assertIsNone(kb)
+
+    def test_rutracker_menu_has_only_account_actions(self):
+        bot = Mock()
+        message = SimpleNamespace(chat=SimpleNamespace(id=1), from_user=SimpleNamespace(id=11))
+        self.request.return_value = SIGNED_IN
+        with patch.object(ui, 'is_authorized', return_value=True), patch.object(ui, 'is_admin', return_value=True), \
+                patch.object(ui, '_thread', lambda fn, *args, **kw: fn(*args)):
+            ui._cmd_rutracker(bot, message)
+        kb = bot.edit_message_text.call_args.kwargs['reply_markup']
+        self.assertEqual([b.callback_data for row in kb.keyboard for b in row], ['rt:acc', 'rt:login'])
+        self.assertEqual(self.request.call_count, 1)
 
     def test_repeat_original_search(self):
         self.request.side_effect = [EXPIRED, EXPIRED, SIGNED_IN, SIGNED_IN]

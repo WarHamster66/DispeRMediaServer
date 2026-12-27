@@ -138,16 +138,6 @@ def _search_path(query: str) -> str:
     return f"forum/tracker.php?nm={quote(words, encoding=_ENC)}&o={sort}&s=2"
 
 
-def browser_url(query='', *, topic='') -> str:
-    """Обычная ссылка на сайт. В браузере пользователь входит самостоятельно."""
-    base = urlsplit(_base())
-    if base.scheme != 'https' or not base.hostname or base.username is not None or base.password is not None:
-        return ''
-    if topic:
-        return urljoin(_base(), f'forum/viewtopic.php?t={topic}') if str(topic).isdecimal() else ''
-    return urljoin(_base(), _search_path(query) or 'forum/tracker.php')
-
-
 def _session() -> requests.Session:
     s = requests.Session()
     with _lock:
@@ -219,7 +209,7 @@ def _solve_challenge(url, previous, progress):
             raise SiteCheckFailed(f'Cloudflare всё ещё требует проверку. Вход не проверен. '
                                   f'Следующая попытка по запросу после {when} (время сервера).')
         if progress:
-            progress(f'⏳ Проверка Cloudflare (до {_CHECK_SECONDS} с). Можно открыть сайт в браузере.')
+            progress(f'⏳ Проверка Cloudflare (до {_CHECK_SECONDS} с)…')
         try:
             sol = flaresolverr.solve(url, timeout_ms=_CHECK_SECONDS * 1000)
         except flaresolverr.ChallengeTimeout:
