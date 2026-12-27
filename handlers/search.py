@@ -85,7 +85,12 @@ def _start(bot, message, query: str) -> None:
     use_lf = bool(lostfilm.logged_in_as())
     use_rt = rutracker.ready()
     if not use_lf and not use_rt:
-        bot.reply_to(message, _not_ready_text())
+        text = _not_ready_text()
+        kb = None
+        if rutracker.is_configured():
+            kb = rt_ui.browser_keyboard(query)
+            text += '\n' + rt_ui.BROWSER_HINT
+        bot.reply_to(message, text, reply_markup=kb)
         return
     where = ' и '.join(n for n, on in (('LostFilm', use_lf), ('RuTracker', use_rt)) if on)
     status = bot.reply_to(message, f'🔎 Ищу «{query}» — {where}…')
@@ -101,7 +106,7 @@ def _run(bot, chat_id: int, msg_id: int, query: str, use_lf: bool, use_rt: bool)
     if not use_lf and lostfilm.is_configured():
         s['note'] = '🔑 На LostFilm не искал: вход не выполнен — /lostfilm'
     elif not use_rt and rutracker.is_configured():
-        s['note'] = '🔑 На RuTracker не искал: вход не выполнен — /rutracker'
+        s.update(use_rt=True, rt='Вход не выполнен — /rutracker')
     with _lock:
         for k, v in list(_sessions.items()):
             if time.time() - v['ts'] > _TTL:
@@ -112,7 +117,8 @@ def _run(bot, chat_id: int, msg_id: int, query: str, use_lf: bool, use_rt: bool)
         with s['lock']:
             s['progress'] = text
             if s['view'] == 'wait':
-                _edit(bot, chat_id, msg_id, f'🔎 {html.escape(query)}\nRuTracker — {text}')
+                _edit(bot, chat_id, msg_id, f'🔎 {html.escape(query)}\nRuTracker — {html.escape(text)}',
+                      rt_ui.browser_keyboard(query))
             elif s['view'] == 'home':
                 _show_home(bot, chat_id, msg_id, token, s)
 
@@ -161,14 +167,16 @@ def _show_first(bot, chat_id: int, msg_id: int, token: str, s: dict) -> None:
     elif rt and not isinstance(rt, str):
         _show_rt(bot, chat_id, msg_id, token, s, back=False)
     else:
-        lines = [f'🤷 По «{s["query"]}» ничего не нашлось.']
+        kb = None
+        lines = [f'🤷 По «{html.escape(s["query"])}» ничего не нашлось.']
         if isinstance(rt, str):
-            lines = [f'⚠️ RuTracker: {rt}']
+            lines = [f'⚠️ RuTracker: {html.escape(rt)}', rt_ui.BROWSER_HINT]
+            kb = rt_ui.browser_keyboard(s['query'])
         if s['note']:
-            lines.append(s['note'])
+            lines.append(html.escape(s['note']))
         if not isinstance(rt, str):
             lines.append('Попробуй короче или по-английски.')
-        _edit(bot, chat_id, msg_id, '\n'.join(lines))
+        _edit(bot, chat_id, msg_id, '\n'.join(lines), kb)
 
 
 # ── экраны ────────────────────────────────────────────────────────────────────
@@ -193,9 +201,11 @@ def _show_home(bot, chat_id: int, msg_id: int, token: str, s: dict) -> None:
         rt = s['rt']
         if s['use_rt']:
             if rt is None:
-                lines += ['', '🧲 <b>RuTracker</b> — ' + s.get('progress', '⏳ ещё ищу…')]
+                lines += ['', '🧲 <b>RuTracker</b> — ' + html.escape(s.get('progress', '⏳ ещё ищу…'))]
+                rt_ui.browser_keyboard(s['query'], kb=kb)
             elif isinstance(rt, str):
-                lines += ['', f'🧲 <b>RuTracker</b> — ⚠️ {html.escape(rt)}']
+                lines += ['', f'🧲 <b>RuTracker</b> — ⚠️ {html.escape(rt)}', rt_ui.BROWSER_HINT]
+                rt_ui.browser_keyboard(s['query'], kb=kb)
             elif rt:
                 n = rt_ui._plural(len(rt), 'раздача', 'раздачи', 'раздач')
                 lines += ['', f'🧲 <b>RuTracker</b> — {n}, от разных релизёров']

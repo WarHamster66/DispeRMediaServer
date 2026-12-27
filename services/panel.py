@@ -118,7 +118,7 @@ def _dispatch(bot, uid, op, d):
     if op == 'status':
         return health.snapshot()
     if op == 'check':
-        health.check(bot)
+        health.check(bot, interactive=True)
         return health.snapshot()
     if op == 'queue':
         return transmission.queue_rows()

@@ -103,9 +103,9 @@ def _solver():
     return 'API доступен'
 
 
-def check(bot):
+def check(bot, *, interactive=False):
     from services import transmission as tr, plex, lostfilm, rutracker, series
-    if not _checking.acquire(blocking=False):
+    if not _checking.acquire(blocking=interactive):
         return
     try:
         _probe('Медиадиск', _storage)
@@ -115,7 +115,10 @@ def check(bot):
         _probe('Transmission', lambda: f'В очереди: {len(tr.get_all_torrents())}')
         if rutracker.is_configured():
             _probe('FlareSolverr', _solver)
-            if 'RuTracker' not in _states:
+            if interactive:
+                status, detail = rutracker.probe_status()
+                observe('RuTracker', status, detail)
+            elif 'RuTracker' not in _states:
                 observe('RuTracker', None, 'Не проверен · /rutracker' if rutracker.ready() else 'Вход /rutracker')
         if lostfilm.is_configured() and 'Вход LostFilm' not in _states:
             observe('Вход LostFilm', None, f'Подписок: {len(series.list_subs())} · /lostfilm'
@@ -162,7 +165,9 @@ def text():
         lines.append(f"{mark} {row['name']} — {row['detail']}{delay}")
         if row['ok'] is not True and row['last_ok']:
             lines.append('    Последний успех: ' + row['last_ok'])
-        if row['last_fail']:
+        if row['ok'] is False:
+            lines.append('    Проверено: ' + row['at'])
+        elif row['last_fail']:
             lines.append('    Сбой: ' + row['last_fail'])
     return '\n'.join(lines)[:3900]
 

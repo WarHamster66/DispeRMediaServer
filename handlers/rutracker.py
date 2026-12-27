@@ -41,6 +41,21 @@ def need_login_text() -> str:
     return '🔑 Нужно войти на RuTracker: /rutracker'
 
 
+def browser_keyboard(query='', *, topic='', kb=None):
+    """Пользователь открывает свой браузер. Данные аккаунта бота в ссылку не входят."""
+    url = rutracker.browser_url(query, topic=topic)
+    if not url:
+        return kb
+    title = 'Открыть раздачу' if topic else 'Открыть поиск' if query else 'Открыть RuTracker'
+    if kb is None:
+        kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton(f'🌐 {title} в браузере', url=url))
+    return kb
+
+
+BROWSER_HINT = 'Открой сайт в своём браузере и пришли сюда файл .torrent или magnet-ссылку.'
+
+
 # ── результаты поиска (сам поиск — handlers/search.py) ────────────────────────
 
 def add_results(query: str, results: list[dict], back: str = '', note: str = '') -> str:
@@ -208,6 +223,10 @@ def _download(bot, chat_id: int, message_id: int, user, token: str, idx: int, co
             return
     try:
         data = rutracker.download(r['id'])
+    except rutracker.SiteCheckFailed as e:
+        bot.send_message(chat_id, f'⚠️ RuTracker: {e}\n{BROWSER_HINT}',
+                         reply_markup=browser_keyboard(topic=r['id']))
+        return
     except rutracker.NeedLogin as e:
         bot.send_message(chat_id, f"🔑 RuTracker: {e}")
         return
@@ -267,19 +286,23 @@ def _cmd_rutracker(bot, message) -> None:
     _thread(_login_flow, bot, message.chat.id, message.from_user, 1, name='RuTrackerLogin')
 
 
-def _verify_login(bot, chat_id, message_id, kb):
-    kb.add(InlineKeyboardButton('🔄 Войти заново', callback_data='rt:login'))
-
+def _verify_login(bot, chat_id, message_id, kb, saved=False):
     def progress(text):
-        _edit(bot, chat_id, message_id, f'RuTracker — {text}')
+        _edit(bot, chat_id, message_id, f'RuTracker — {text}', browser_keyboard())
 
     try:
         who = rutracker.verify_login(progress)
         text = (f'✅ RuTracker подтвердил вход ({who}).\n'
                 'Для поиска просто напиши боту название фильма или сериала.')
+        if saved:
+            text += '\nПроверена текущая сессия. Сохранённый пароль понадобится при следующем входе.'
     except Exception as e:
         logger.warning('RuTracker login check failed: %s', e)
         text = f'⚠️ RuTracker: {e}'
+        if isinstance(e, rutracker.SiteCheckFailed):
+            browser_keyboard(kb=kb)
+    kb.add(InlineKeyboardButton('🔄 Проверить вход' if rutracker.logged_in_as() else '🔑 Войти',
+                                callback_data='rt:login'))
     _edit(bot, chat_id, message_id, text, kb)
 
 
@@ -298,7 +321,11 @@ def _account_saved(bot, message, login: str, changed: bool, note: str) -> None:
         rutracker.forget_session()  # прежний вход был под другим аккаунтом
     audit(message.from_user, 'RUTRACKER_ACCOUNT', login)
     if rutracker.logged_in_as():
-        bot.send_message(chat_id, f'✅ Аккаунт {login} сохранён. Вход уже выполнен.{note}')
+        bot.send_message(chat_id, f'Данные аккаунта {login} сохранены.{note}')
+        status = bot.send_message(chat_id, '🔎 Проверяю текущую сессию на RuTracker…')
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton('✏️ Сменить аккаунт', callback_data='rt:acc'))
+        _thread(_verify_login, bot, chat_id, status.message_id, kb, True, name='RuTrackerCheck')
         return
     bot.send_message(chat_id, f'✅ Аккаунт {login} сохранён в .env. Вхожу на RuTracker…{note}')
     _thread(_login_flow, bot, chat_id, message.from_user, 1, name='RuTrackerLogin')
@@ -307,9 +334,10 @@ def _account_saved(bot, message, login: str, changed: bool, note: str) -> None:
 def _login_flow(bot, chat_id: int, user, attempt: int) -> None:
     """Открыть вход; если сайт просит капчу — прислать картинку и ждать код."""
     try:
-        image = rutracker.start_login()
+        image = rutracker.start_login(lambda text: bot.send_message(chat_id, text, reply_markup=browser_keyboard()))
     except Exception as e:
-        bot.send_message(chat_id, f'⚠️ RuTracker: {e}')
+        rutracker.report_error(e)
+        bot.send_message(chat_id, f'⚠️ RuTracker: {e}', reply_markup=browser_keyboard())
         return
     if image is None:
         _finish_login(bot, chat_id, user, '', attempt)  # капча не нужна
@@ -337,6 +365,7 @@ def _finish_login(bot, chat_id: int, user, code: str, attempt: int) -> None:
     try:
         name = rutracker.finish_login(code)
     except rutracker.BadCaptcha as e:
+        rutracker.report_error(e)
         if attempt < _CAPTCHA_TRIES:
             bot.send_message(chat_id, f'❌ {e} — вот новая картинка.')
             _thread(_login_flow, bot, chat_id, user, attempt + 1, name='RuTrackerLogin')
@@ -344,6 +373,7 @@ def _finish_login(bot, chat_id: int, user, code: str, attempt: int) -> None:
             bot.send_message(chat_id, '❌ Код снова не подошёл. Попробуй позже: /rutracker')
         return
     except rutracker.BadCredentials as e:
+        rutracker.report_error(e)
         kb = None
         if user and is_admin(user.id):
             kb = InlineKeyboardMarkup()
@@ -351,7 +381,8 @@ def _finish_login(bot, chat_id: int, user, code: str, attempt: int) -> None:
         bot.send_message(chat_id, f'❌ RuTracker: {e} ({config.RUTRACKER_USER}).', reply_markup=kb)
         return
     except Exception as e:
-        bot.send_message(chat_id, f'⚠️ Не получилось войти на RuTracker: {e}')
+        rutracker.report_error(e)
+        bot.send_message(chat_id, f'⚠️ Не получилось войти на RuTracker: {e}', reply_markup=browser_keyboard())
         return
     if user:
         audit(user, 'RUTRACKER_LOGIN', name)
@@ -398,6 +429,13 @@ def _callback(bot, call) -> None:
             pass
     elif data == 'login':
         bot.answer_callback_query(call.id)
+        if rutracker.logged_in_as():
+            kb = InlineKeyboardMarkup()
+            if is_admin(call.from_user.id):
+                kb.add(InlineKeyboardButton('✏️ Сменить аккаунт', callback_data='rt:acc'))
+            _edit(bot, chat_id, msg_id, '🔎 Проверяю текущую сессию на RuTracker…')
+            _thread(_verify_login, bot, chat_id, msg_id, kb, name='RuTrackerCheck')
+            return
         try:
             bot.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
         except Exception:

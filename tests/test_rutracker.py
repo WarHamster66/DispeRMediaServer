@@ -1,7 +1,10 @@
 """Offline regression tests. No Telegram, tracker or Docker connection required."""
 import os
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -9,6 +12,8 @@ with patch.dict(os.environ, TELEGRAM_TOKEN='test', TELEGRAM_CHAT_ID='1', CREATOR
                 TRANSMISSION_HOST='localhost', TRANSMISSION_USER='test', TRANSMISSION_PASSWORD='test'):
     from services import rutracker as rt
     from services import flaresolverr as fs
+    from services import health
+    from handlers import rutracker as ui, search
 
 
 def response(body, code=200):
@@ -24,35 +29,152 @@ CHALLENGE = response('Just a moment', 403)
 class Recovery(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(rt, '_state', {
-            'cookies': [{'name': 'bb_session', 'value': 'original'}]}))
+            'name': 'Tester', 'cookies': [{'name': 'bb_session', 'value': 'original'}]}))
         self.enterContext(patch.object(rt, '_login', {}))
-        self.enterContext(patch.object(rt, '_persist'))
-        self.enterContext(patch.multiple(rt.config, RUTRACKER_USER='Tester', RUTRACKER_PASSWORD='test'))
-        self.request = self.enterContext(patch.object(requests.Session, 'request'))
+        self.persist = self.enterContext(patch.object(rt, '_persist'))
+        self.enterContext(patch.multiple(health, _states={}, _failures={}))
+        self.enterContext(patch.multiple(rt.config, RUTRACKER_USER='Tester', RUTRACKER_PASSWORD='test',
+                                         RUTRACKER_URL='https://example.org/'))
+        self.request = Mock()
+
+        def send(session, method, url, **kwargs):
+            result = self.request(method, url, **kwargs)
+            if method == 'POST' and result is SIGNED_IN:
+                session.cookies.set('bb_session', 'renewed')
+            return result
+
+        self.enterContext(patch.object(requests.Session, 'request', send))
         self.solve = self.enterContext(patch.object(fs, 'solve'))
 
-    def test_retry_cloudflare_preserves_account(self):
+    def test_cloudflare_preserves_account(self):
         self.request.side_effect = [CHALLENGE, SIGNED_IN]
-        self.solve.side_effect = [fs.ChallengeTimeout(), {
+        self.solve.return_value = {
             'cookies': [{'name': 'cf_clearance', 'value': 'pass'},
-                        {'name': 'bb_session', 'value': 'guest'}], 'user_agent': 'ua'}]
+                        {'name': 'bb_session', 'value': 'guest'}], 'user_agent': 'ua'}
         progress = []
         self.assertEqual(rt.verify_login(progress.append), 'Tester')
-        self.assertEqual(self.solve.call_count, 2)
+        self.assertEqual(self.solve.call_count, 1)
         self.assertEqual(rt._session().cookies.get('bb_session'), 'original')
         self.assertEqual(rt._session().cookies.get('cf_clearance'), 'pass')
-        self.assertEqual(len(progress), 3)
+        self.assertEqual(len(progress), 2)
 
-    def test_two_timeouts_stop(self):
+    def test_timeout_backoff_allows_normal_site_recovery(self):
+        self.request.side_effect = [CHALLENGE, CHALLENGE, SIGNED_IN, CHALLENGE]
+        self.solve.side_effect = fs.ChallengeTimeout()
+        with self.assertRaisesRegex(rt.SiteCheckFailed, 'Cloudflare'):
+            rt.search('film')
+        with self.assertRaisesRegex(rt.SiteCheckFailed, 'время сервера'):
+            rt.verify_login()
+        self.assertEqual(self.solve.call_count, 1)
+        self.assertEqual(self.solve.call_args.kwargs['timeout_ms'], 75000)
+        self.assertIn('вход не проверен', health.text())
+        self.assertEqual(rt.logged_in_as(), 'Tester')
+        self.assertEqual(rt.verify_login(), 'Tester')
+        self.assertTrue(health._states['RuTracker']['ok'])
+        rt._state['challenge_failed'] -= rt._CHECK_COOLDOWN
+        with self.assertRaises(rt.SiteCheckFailed):
+            rt.verify_login()
+        self.assertEqual(self.solve.call_count, 2)
+
+    def test_health_never_sends_password_or_mutates_cookies(self):
+        redirect = response('', 302)
+        redirect.headers['Location'] = '/forum/login.php?redirect=tracker.php'
+        self.request.side_effect = [CHALLENGE, SIGNED_IN, redirect, EXPIRED, requests.Timeout()]
+        for expected, text in [(False, '403'), (True, 'подтверждён'), (False, '/rutracker'),
+                               (False, '/rutracker'), (False, 'Timeout')]:
+            ok, detail = rt.probe_status()
+            self.assertIs(ok, expected)
+            self.assertIn(text, detail)
+        self.assertEqual(self.request.call_count, 5)
+        for call in self.request.call_args_list:
+            self.assertEqual(call.args[0], 'GET')
+            self.assertFalse(call.kwargs['allow_redirects'])
+        self.solve.assert_not_called()
+        self.persist.assert_not_called()
+
+    def test_reentering_account_checks_site_before_success(self):
+        bot = Mock()
+        message = SimpleNamespace(chat=SimpleNamespace(id=1), from_user=SimpleNamespace(id=11))
         self.request.return_value = CHALLENGE
         self.solve.side_effect = fs.ChallengeTimeout()
-        with self.assertRaisesRegex(rt.RuTrackerError, 'Cloudflare'):
-            rt.search('film')
-        self.assertEqual(self.solve.call_count, 2)
+        with patch.object(ui, 'audit'), patch.object(ui, '_thread', lambda fn, *args, **kw: fn(*args)):
+            ui._account_saved(bot, message, 'Tester', False, '')
+        self.assertEqual(self.request.call_count, 1)
+        self.assertNotIn('Вход уже выполнен', str(bot.send_message.call_args_list))
+        self.assertIn('Вход не проверен', bot.edit_message_text.call_args.args[0])
         self.assertEqual(rt.logged_in_as(), 'Tester')
+        self.persist.assert_not_called()
+
+    def test_interactive_health_updates_stale_failure_without_background_site_requests(self):
+        health.observe('RuTracker', False, 'Старая ошибка')
+        self.request.side_effect = [CHALLENGE, SIGNED_IN]
+        with patch.object(health, '_probe'), patch.object(health.config, 'CUSTOM_SERVICES', []):
+            health.check(Mock())
+            self.request.assert_not_called()
+            health.check(Mock(), interactive=True)
+            self.assertIn('Cloudflare (HTTP 403)', health.text())
+            self.assertNotIn('Старая ошибка', health.text())
+            health.check(Mock(), interactive=True)
+            self.assertIn('🟢 RuTracker', health.text())
+            self.assertIn('Вход подтверждён сайтом', health.text())
+        self.solve.assert_not_called()
+
+    def test_no_session_still_offers_browser(self):
+        rt._state.pop('name')
+        bot = Mock()
+        with patch.object(search.lostfilm, 'logged_in_as', return_value=None):
+            search._start(bot, Mock(), 'Зверополис')
+        self.assertIn('tracker.php?nm=', bot.reply_to.call_args.kwargs['reply_markup'].keyboard[0][0].url)
+        self.request.assert_not_called()
+
+    def test_blocked_download_offers_topic_without_repeating_request(self):
+        bot = Mock()
+        found = {'t': {'results': [{'title': 'Test', 'id': '123'}]}}
+        self.request.return_value = CHALLENGE
+        self.solve.side_effect = fs.ChallengeTimeout()
+        with patch.object(ui, '_searches', found):
+            ui._download(bot, 1, 2, None, 't', 0, confirmed=True)
+        self.assertEqual(self.request.call_count, 1)
+        kb = bot.send_message.call_args.kwargs['reply_markup']
+        self.assertTrue(kb.keyboard[0][0].url.endswith('viewtopic.php?t=123'))
+
+    def test_unexpected_before_login_no_password(self):
+        for page in [response('Maintenance'), response('Access denied', 403)]:
+            self.request.return_value = page
+            with self.assertRaisesRegex(rt.RuTrackerError, 'Пароль не отправлялся'):
+                rt.start_login()
+        self.assertEqual([x.args[0] for x in self.request.call_args_list], ['GET', 'GET'])
+        self.assertFalse(rt._login)
+
+    def test_login_without_session_not_saved(self):
+        rt.forget_session()
+        self.request.side_effect = [EXPIRED, response('<a id="logged-in-username">Tester</a>')]
+        rt.start_login()
+        with self.assertRaisesRegex(rt.RuTrackerError, 'Сайт не выдал сессию'):
+            rt.finish_login()
+        self.assertIsNone(rt.logged_in_as())
+
+    def test_browser_link_on_single_and_combined_search(self):
+        bot = Mock()
+        s = dict(query='Зверополис & 2', shows=[], rt='Ошибка <403>', use_rt=True,
+                 note='', lock=threading.RLock())
+        for shows in [[], [dict(show='Show', link='/series/Show')]]:
+            s['shows'] = shows
+            search._show_first(bot, 1, 2, 'test', s)
+            call = bot.edit_message_text.call_args
+            self.assertIn('&lt;403&gt;', call.args[0])
+            self.assertIn('.torrent', call.args[0])
+            links = [b.url for row in call.kwargs['reply_markup'].keyboard for b in row if b.url]
+            self.assertEqual(len(links), 1)
+            self.assertEqual(urlsplit(links[0]).hostname, 'example.org')
+            self.assertIn('nm=Зверополис 2&', unquote(links[0], encoding='cp1251'))
+            self.assertNotIn('original', links[0])
+        self.assertEqual(rt.browser_url(topic='1'), 'https://example.org/forum/viewtopic.php?t=1')
+        with patch.object(rt.config, 'RUTRACKER_URL', 'https://secret:pass@example.org/'):
+            self.assertFalse(rt.browser_url('film'))
 
     def test_repeat_original_search(self):
-        self.request.side_effect = [EXPIRED, response('form'), SIGNED_IN, SIGNED_IN]
+        self.request.side_effect = [EXPIRED, EXPIRED, SIGNED_IN, SIGNED_IN]
         self.assertEqual(rt.search('film'), [])
         calls = self.request.call_args_list
         self.assertEqual([c.args[0] for c in calls], ['GET', 'GET', 'POST', 'GET'])
@@ -67,7 +189,7 @@ class Recovery(unittest.TestCase):
         self.assertIsNone(rt.logged_in_as())
 
     def test_repeated_expiry_stops(self):
-        self.request.side_effect = [EXPIRED, response('form'), SIGNED_IN, EXPIRED]
+        self.request.side_effect = [EXPIRED, EXPIRED, SIGNED_IN, EXPIRED]
         with self.assertRaises(rt.NeedLogin):
             rt.download('12')
         self.assertEqual(self.request.call_count, 4)
@@ -79,7 +201,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(rt.logged_in_as(), 'Tester')
 
     def test_bad_password_stops(self):
-        self.request.side_effect = [EXPIRED, response('form'),
+        self.request.side_effect = [EXPIRED, EXPIRED,
                                     response('<div class="msg-main">Ошибка пароля</div>')]
         with self.assertRaisesRegex(rt.NeedLogin, 'пароль'):
             rt.search('film')
@@ -95,7 +217,7 @@ class Recovery(unittest.TestCase):
 
     def test_renewal_network_failure_can_retry(self):
         self.request.side_effect = [EXPIRED, rt.requests.Timeout(), rt.requests.Timeout(), rt.requests.Timeout(),
-                                    response('form'), SIGNED_IN, SIGNED_IN]
+                                    EXPIRED, SIGNED_IN, SIGNED_IN]
         with patch.object(rt.time, 'sleep'):
             with self.assertRaisesRegex(rt.RuTrackerError, 'минуту'):
                 rt.search('film')

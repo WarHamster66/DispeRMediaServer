@@ -46,7 +46,7 @@ def _command(bot, message):
 
 def _refresh(bot, chat, mid):
     def run():
-        health.check(bot)
+        health.check(bot, interactive=True)
         kb = Keyboard()
         kb.row(Button('Обновить', callback_data='dash:health'))
         if is_admin(chat):
