@@ -27,8 +27,8 @@ _port: int | None = None
 
 
 def browser_proxy() -> dict | None:
-    """Прокси для браузера FlareSolverr (формат его API) или None — напрямую."""
-    if not config.PROXY_URL:
+    """FlareSolverr и окно Chromium используют тот же маршрут, что и клиент RuTracker."""
+    if not config.RUTRACKER_USE_PROXY or not config.PROXY_URL:
         return None
     p = urlparse(config.PROXY_URL)
     if p.scheme in ('http', 'https'):

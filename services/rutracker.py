@@ -7,7 +7,8 @@
   • поиск и скачивание — только после входа: логин и пароль из .env
     (RUTRACKER_USER / RUTRACKER_PASSWORD), капчу (если сайт попросит) бот
     присылает картинкой — команда /rutracker;
-  • в РФ сайт заблокирован — запросы идут через PROXY_URL.
+  • по умолчанию используется PROXY_URL, если он задан. При
+    RUTRACKER_USE_PROXY=false маршрутизацией управляет сеть сервера.
 
 Страницы сайта в windows-1251, и запросы туда — тоже в windows-1251.
 """
@@ -156,7 +157,9 @@ def _session() -> requests.Session:
                           'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8'})
         for c in _state.get('cookies', []):
             s.cookies.set(c['name'], c['value'], domain=c.get('domain', ''), path=c.get('path', '/'))
-    if config.PROXY_URL:
+    if not config.RUTRACKER_USE_PROXY:
+        s.trust_env = False  # HTTP(S)_PROXY из окружения тоже меняет маршрут
+    elif config.PROXY_URL:
         s.proxies = {'http': config.PROXY_URL, 'https': config.PROXY_URL}
     return s
 
@@ -193,7 +196,9 @@ def probe_status() -> tuple[bool | None, str]:
     if s.revision != _state.get('revision', 0) or s.clearance_at != _state.get('solved_at'):
         return None, 'Сессия обновилась во время проверки'
     if _is_challenge(r):
-        return False, f'Cloudflare (HTTP {r.status_code}) · вход не проверен'
+        if time.time() < _state.get('challenge_failed', 0) + _CHECK_COOLDOWN:
+            return False, 'Таймаут Cloudflare · вход не проверен'
+        return None, f'Cloudflare (HTTP {r.status_code}) · вход не проверен · /rutracker'
     page = _page(r) if r.status_code == 200 else ''
     if _LOGGED_IN in page:
         return True, 'Вход подтверждён сайтом'

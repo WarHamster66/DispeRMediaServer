@@ -46,6 +46,29 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(requests.Session, 'request', send))
         self.solve = self.enterContext(patch.object(fs, 'solve'))
 
+    def test_router_mode_skips_proxy_for_tracker_and_browser_only(self):
+        proxy = 'socks5h://user:pass@proxy.example:1080'
+        with patch.multiple(rt.config, PROXY_URL=proxy, RUTRACKER_USE_PROXY=False), \
+                patch.dict(os.environ, HTTPS_PROXY='http://proxy.example:3128'), \
+                patch.object(fs.socks_bridge, '_ensure_running') as bridge, \
+                patch.object(fs._session, 'post') as post, rt._session() as session:
+            settings = session.merge_environment_settings('https://example.org/', {}, None, None, None)
+            self.assertFalse(settings['proxies'])
+            post.return_value.json.return_value = {'status': 'ok'}
+            REAL_SOLVE('https://example.org/')
+            self.assertNotIn('proxy', post.call_args.kwargs['json'])
+            bridge.assert_not_called()
+            self.assertEqual(rt.config.PROXY_URL, proxy)
+
+    def test_proxy_mode_keeps_both_clients_on_configured_proxy(self):
+        proxy = 'socks5h://proxy.example:1080'
+        with patch.multiple(rt.config, PROXY_URL=proxy, RUTRACKER_USE_PROXY=True), \
+                patch.object(fs._session, 'post') as post, rt._session() as session:
+            self.assertEqual(session.proxies, {'http': proxy, 'https': proxy})
+            post.return_value.json.return_value = {'status': 'ok'}
+            REAL_SOLVE('https://example.org/')
+            self.assertEqual(post.call_args.kwargs['json']['proxy'], {'url': 'socks5://proxy.example:1080'})
+
     def test_cloudflare_preserves_account(self):
         self.request.side_effect = [CHALLENGE, SIGNED_IN]
         self.solve.return_value = {
@@ -80,7 +103,7 @@ class Recovery(unittest.TestCase):
         redirect = response('', 302)
         redirect.headers['Location'] = '/forum/login.php?redirect=tracker.php'
         self.request.side_effect = [CHALLENGE, SIGNED_IN, redirect, EXPIRED, requests.Timeout()]
-        for expected, text in [(False, '403'), (True, 'подтверждён'), (False, '/rutracker'),
+        for expected, text in [(None, '403'), (True, 'подтверждён'), (False, '/rutracker'),
                                (False, '/rutracker'), (False, 'Timeout')]:
             ok, detail = rt.probe_status()
             self.assertIs(ok, expected)
@@ -91,6 +114,14 @@ class Recovery(unittest.TestCase):
             self.assertFalse(call.kwargs['allow_redirects'])
         self.solve.assert_not_called()
         self.persist.assert_not_called()
+
+    def test_health_keeps_actual_timeout_visible_during_cooldown(self):
+        rt._state['challenge_failed'] = rt.time.time()
+        self.request.return_value = CHALLENGE
+        ok, detail = rt.probe_status()
+        self.assertIs(ok, False)
+        self.assertIn('Таймаут', detail)
+        self.solve.assert_not_called()
 
     def test_reentering_account_checks_site_before_success(self):
         bot = Mock()
@@ -112,8 +143,9 @@ class Recovery(unittest.TestCase):
             health.check(Mock())
             self.request.assert_not_called()
             health.check(Mock(), interactive=True)
+            self.assertIn('⚪ RuTracker', health.text())
             self.assertIn('Cloudflare (HTTP 403)', health.text())
-            self.assertNotIn('Старая ошибка', health.text())
+            self.assertIn('Старая ошибка', health._states['RuTracker']['last_fail'])
             health.check(Mock(), interactive=True)
             self.assertIn('🟢 RuTracker', health.text())
             self.assertIn('Вход подтверждён сайтом', health.text())

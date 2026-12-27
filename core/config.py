@@ -83,6 +83,8 @@ SERIES_FOLDER: str = _raw.get('SERIES_FOLDER', 'Сериалы')         # ку�
 RUTRACKER_USER: str = os.environ.get('RUTRACKER_USER', '')
 RUTRACKER_PASSWORD: str = os.environ.get('RUTRACKER_PASSWORD', '')
 RUTRACKER_URL: str = _raw.get('RUTRACKER_URL', 'https://rutracker.org/')
+# Только явное false в JSON разрешает отключить общий прокси для RuTracker.
+RUTRACKER_USE_PROXY: bool = _raw.get('RUTRACKER_USE_PROXY', True) is not False
 FLARESOLVERR_URL: str = _raw.get('FLARESOLVERR_URL', 'http://127.0.0.1:8191')
 SERIES_QUALITY: str = _raw.get('SERIES_QUALITY', '1080')          # предпочитаемое качество
 SERIES_CHECK_MINUTES: int = int(_raw.get('SERIES_CHECK_MINUTES', 30))

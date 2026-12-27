@@ -99,7 +99,7 @@ def install() -> bool:
         return False
     ok(f'FlareSolverr работает: 127.0.0.1:{PORT} (контейнер {NAME}, автозапуск)')
     if not has_proxy():
-        warn('В России RuTracker заблокирован — нужен зарубежный прокси: PROXY_URL в .env')
+        warn('PROXY_URL не задан. Проверьте доступ к RuTracker через сеть сервера.')
     return True
 
 
